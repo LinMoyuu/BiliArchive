@@ -482,10 +482,7 @@ pub(super) fn has_resumable_at(path: &Path, uid: u64, root: &str, doc: &Doc) -> 
     }
     if task.options.types.iter().any(|t| t == "likes") {
         // A paused run may have saved the notice feed before creating detail cursors.
-        for item in doc.items.iter().filter(|i| {
-            i.ty == "likes"
-                && (task.options.contains(i.timestamp) || task.likes.contains_key(&i.id))
-        }) {
+        for item in doc.items.iter().filter(|item| task.like_in_scope(item, &task.options)) {
             let mut cursor = task.likes.get(&item.id).cloned().unwrap_or_default();
             if cursor.is_done() && item.like_detail.status == LikeStatus::Finished {
                 continue;

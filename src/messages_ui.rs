@@ -591,7 +591,9 @@ pub fn install(
                 w.get_message_from().as_str(),
                 w.get_message_to().as_str(),
             ) {
-                Ok(o) => {
+                Ok(mut o) => {
+                    o.automatic_end = w.get_message_date_auto_end();
+                    o.auto_incremental = Some(w.get_message_auto_incremental());
                     let _ = tx.send(Cmd::Messages(Action::Collect(
                         shared.account_uid.load(Ordering::SeqCst),
                         o,

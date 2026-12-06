@@ -6,6 +6,7 @@ mod local_read;
 mod offline;
 mod my_comments;
 mod collection_time;
+mod incremental;
 mod portable_zip;
 mod archive;
 mod bili;
@@ -336,8 +337,8 @@ enum Cmd {
     Messages(messages_ui::Action),
     ReadArchives { cookie: String, batch: u64 },
     AddVideos(Vec<String>),
-    Start,
-    CrawlUp,
+    Start { auto: bool },
+    CrawlUp { auto: bool },
     QueryTotals { types: Vec<u32>, uid: u64, cookie: String, batch: u64 },
     ProcessResources,
 }
@@ -751,6 +752,14 @@ fn record_comment_collection(root: &std::path::Path, uid: u64, saved: bool, shar
         }
     }
 }
+fn finish_comment_baseline(shared: &Arc<Shared>, ui: &Weak<AppWindow>, root: &std::path::Path, task: &checkpoint::Task) {
+    if let Some(run) = &task.incremental_run {
+        if let Err(error) = run.commit(&archive::root(root), task.uid) {
+            push_log(shared, ui, format!("保存增量基线失败：{error:#}"));
+        }
+    }
+}
+
 fn comment_archive_failure(shared:&Arc<Shared>,ui:&Weak<AppWindow>,task:&checkpoint::Task,error:impl std::fmt::Display) {
     active_task(shared,ui,task);
     let text=format!("评论自动归档失败，断点已保留：{}",error);
@@ -846,10 +855,10 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
             messages_ui::ensure_view(*uid,&shared,&ui);
             continue;
         }
-        let task_type=match &cmd {Cmd::Start|Cmd::CrawlUp=>1,Cmd::ProcessResources=>3,_=>0};
+        let task_type=match &cmd {Cmd::Start { .. } | Cmd::CrawlUp { .. }=>1,Cmd::ProcessResources=>3,_=>0};
         let _task=TaskGuard::begin(&shared,&ui,task_type);
         let on_demand = !shared.cfg.lock().unwrap().archive_precache;
-        if matches!(&cmd, Cmd::Start | Cmd::CrawlUp | Cmd::ProcessResources) {
+        if matches!(&cmd, Cmd::Start { .. } | Cmd::CrawlUp { .. } | Cmd::ProcessResources) {
             let compact = {
                 let doc = shared.doc.lock().unwrap();
                 doc.stats.comments > 0 && doc.videos.iter().all(|v| v.comments.is_empty())
@@ -1074,7 +1083,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 set_busy(&shared, &ui, false);
             }
 
-            Cmd::Start => {
+            Cmd::Start { auto } => {
                 let mut targets: Vec<Video> = shared
                     .rows
                     .lock()
@@ -1087,18 +1096,8 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                     push_log(&shared, &ui, "请先勾选稿件");
                     continue;
                 }
-                {
-                    let doc = shared.doc.lock().unwrap();
-                    let saved: HashMap<_, _> = doc.videos.iter()
-                        .map(|video| ((video.reply_type(), video.aid), &video.comments))
-                        .collect();
-                    for target in &mut targets {
-                        if target.comments.is_empty() {
-                            if let Some(comments) = saved.get(&(target.reply_type(), target.aid)) {
-                                target.comments = (**comments).clone();
-                            }
-                        }
-                    }
+                for target in &mut targets {
+                    target.comments.clear();
                 }
                 let cfg = shared.cfg.lock().unwrap().clone();
                 let output_root=PathBuf::from(export_dir_of(&cfg));
@@ -1121,7 +1120,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                     cfg.include_replies,
                     targets,
                 )
-                .resume()
+                .resume(&archive::root(&output_root), auto)
                 {
                     Ok(t) => t,
                     Err(e) => {
@@ -1131,6 +1130,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 };
                 if let Err(error)=persist_comment_progress(&output_root,&task,&task.doc().videos) {
                     comment_archive_failure(&shared,&ui,&task,format!("{error:#}"));continue;
+                }
+                if let Some(run) = &task.incremental_run {
+                    push_log(&shared, &ui, run.summary());
                 }
                 push_log(&shared,&ui,format!("评论自动归档目录：{}",archive::root(&output_root).join(task.uid.to_string()).join("comments").display()));
                 {
@@ -1159,9 +1161,13 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                     }
                     let mut cursor = task.cursors.get(&key).cloned().unwrap_or_default();
                     log_foot(&shared, &ui, format!("采集：{}", video.display_title()));
+                    let floor = task.incremental_run.as_ref().map_or(0, |run| {
+                        run.floor(&incremental::work_key(video.reply_type(), video.aid, cfg.include_replies))
+                    });
                     let result = client.comments_of_resume(
                         &mut video,
                         cfg.include_replies,
+                        floor,
                         &shared.cancel,
                         &mut cursor,
                         |v, cursor| {
@@ -1175,7 +1181,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                             task=next;
                             active_task(&shared, &ui, &task);
                             {
-                                shared.doc.lock().unwrap().merge_video(v.clone());
+                                shared.doc.lock().unwrap().merge_collected_video(v.clone());
                             }
                             let progress = format!(
                                 "稿件 {}/{} · 已保存 {} 条主评论 / {} 条回复",
@@ -1187,7 +1193,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                             Ok(())
                         },
                     );
-                    shared.doc.lock().unwrap().merge_video(video.clone());
+                    shared.doc.lock().unwrap().merge_collected_video(video.clone());
                     match result {
                         Ok(())=>{
                             let mut next=task.clone();next.targets[index]=video.clone();next.cursors.insert(key.clone(),cursor);next.done.push(key);
@@ -1212,6 +1218,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 let stopped = failure.is_none() && shared.cancel.load(Ordering::SeqCst)
                     && !shared.pause_requested.load(Ordering::SeqCst);
                 let complete = failure.is_none() && task.complete();
+                if complete && !shared.cancel.load(Ordering::SeqCst) {
+                    finish_comment_baseline(&shared, &ui, &output_root, &task);
+                }
                 if complete || stopped {
                     clear_checkpoint(&shared, &ui);
                 } else {
@@ -1233,7 +1242,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 if failure.is_none() {process_comment_resources(&shared, &ui, &task.targets,&output_root);}
             }
 
-            Cmd::CrawlUp => {
+            Cmd::CrawlUp { auto } => {
                 let cfg = shared.cfg.lock().unwrap().clone();
                 let output_root=PathBuf::from(export_dir_of(&cfg));
                 if cfg.sessdata.trim().is_empty() {
@@ -1272,7 +1281,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                     cfg.include_replies,
                     vec![],
                 )
-                .resume()
+                .resume(&archive::root(&output_root), auto)
                 {
                     Ok(t) => t,
                     Err(e) => {
@@ -1283,6 +1292,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 };
                 if let Err(error)=persist_comment_progress(&output_root,&task,&task.doc().videos) {
                     comment_archive_failure(&shared,&ui,&task,format!("{error:#}"));continue;
+                }
+                if let Some(run) = &task.incremental_run {
+                    push_log(&shared, &ui, run.summary());
                 }
                 push_log(&shared,&ui,format!("评论自动归档目录：{}",archive::root(&output_root).join(task.uid.to_string()).join("comments").display()));
                 active_task(&shared, &ui, &task);
@@ -1340,7 +1352,15 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                                 set_type_total(&shared, &ui, ty, Some(total));
                                 let rows_on_page = page_rows.len();
                                 let changed:HashSet<_>=page_rows.iter().map(|row|(row.ty.max(1),row.oid)).collect();
-                                let mut next=task.clone();next.accept(ty,page,page_rows,total);
+                                let mut next = task.clone();
+                                let key = incremental::creator_key(ty, cfg.include_replies);
+                                let beyond = next.incremental_run.as_mut().is_some_and(|run| {
+                                    run.beyond(&key, page_rows.iter().map(|row| row.ctime.max(0) as u64))
+                                });
+                                next.accept(ty, page, page_rows, total);
+                                if beyond {
+                                    next.stages[stage_index].done = true;
+                                }
                                 let partial:Vec<_>=bili::rows_to_videos(&next.rows,cfg.include_replies,self_mid,&self_name).into_iter().filter(|v|changed.contains(&(v.reply_type(),v.aid))).collect();
                                 if let Err(error)=persist_comment_progress(&output_root,&next,&partial) {
                                     archive_failure = Some(error);
@@ -1352,7 +1372,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                                 log_foot(&shared, &ui, format!("已保存{label}第 {page} 页 · {rows_on_page} 条评论"));
                                 {
                                     let mut doc=shared.doc.lock().unwrap();
-                                    for video in partial {doc.merge_video(video);}
+                                    for video in partial {doc.merge_collected_video(video);}
                                 }
                                 refresh_stats(&shared, &ui);
                             }
@@ -1381,6 +1401,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 }
                 let rows = task.rows.clone();
                 if rows.is_empty() {
+                    if task.complete() && !aborted && !shared.cancel.load(Ordering::SeqCst) {
+                        finish_comment_baseline(&shared, &ui, &output_root, &task);
+                    }
                     let stopped = shared.cancel.load(Ordering::SeqCst)
                         && !shared.pause_requested.load(Ordering::SeqCst);
                     if task.complete() || stopped {
@@ -1526,12 +1549,15 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                 if let Err(error)=persist_comment_progress(&output_root,&task,&videos) {
                     comment_archive_failure(&shared,&ui,&task,format!("{error:#}"));continue;
                 }
+                if task.complete() && !aborted && !shared.cancel.load(Ordering::SeqCst) {
+                    finish_comment_baseline(&shared, &ui, &output_root, &task);
+                }
                 let exported = videos.clone();
                 let hidden = videos.iter().filter(|v| v.is_hidden()).count();
                 {
                     let mut doc = shared.doc.lock().unwrap();
                     for v in videos {
-                        doc.merge_video(v);
+                        doc.merge_collected_video(v);
                     }
                 }
                 refresh_stats(&shared, &ui);
@@ -2342,6 +2368,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 for (&ty,state) in &shared.range_session.lock().unwrap().ranges {
                     if !state.available() {
                         let mut saved=state.disabled_preference().or_else(||cfg.ranges.get(&ty).cloned()).unwrap_or_default();saved.enabled=false;ranges.insert(ty,saved);
+                    } else if !w.get_has_resume() && state.uses_auto_end() {
+                        if let Some(range) = ranges.get_mut(&ty) {
+                            range.to = 0;
+                        }
                     }
                 }
                 if let Err(e) = collection::validate(&ranges, true) {
@@ -2355,7 +2385,8 @@ fn main() -> Result<(), slint::PlatformError> {
             cfg.include_replies = w.get_include_replies();
             cfg.save_reported();
             drop(cfg);
-            let _ = tx.send(if scope == 0 { Cmd::CrawlUp } else { Cmd::Start });
+            let auto = w.get_comment_auto_incremental();
+            let _ = tx.send(if scope == 0 { Cmd::CrawlUp { auto } } else { Cmd::Start { auto } });
         });
     }
 
@@ -2834,7 +2865,13 @@ fn set_account_with_loading(shared: &Arc<Shared>, ui: &Weak<AppWindow>, uid: u64
     archive::set_account(uid);
     if old != uid {
         account_ui::reset(shared, ui, uid);
-        emit(ui,|w|{w.set_message_groups(false);w.set_message_groups_confirm(false);message_dates::reset(w);});
+        emit(ui, |w| {
+            w.set_message_groups(false);
+            w.set_message_groups_confirm(false);
+            w.set_comment_auto_incremental(true);
+            w.set_message_auto_incremental(true);
+            message_dates::reset(w);
+        });
         *shared.messages.lock().unwrap() = messages::Store::default();
         messages_ui::refresh(shared, ui);
         if !preserve_loading && uid != 0 && shared.cfg.lock().unwrap().archive_precache {

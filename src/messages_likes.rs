@@ -143,9 +143,7 @@ pub(super) fn collect(
         .doc
         .items
         .iter()
-        .filter(|i| {
-            i.ty == "likes" && (options.contains(i.timestamp) || task.likes.contains_key(&i.id))
-        })
+        .filter(|item| task.like_in_scope(item, options))
         .map(|i| i.id.clone())
         .collect();
     if task.likes.keys().any(|key| !cards.contains(key)) {

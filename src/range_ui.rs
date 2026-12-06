@@ -35,6 +35,9 @@ impl RangeState {
     pub fn available(&self) -> bool {
         self.total.is_some_and(|n| n > 0)
     }
+    pub fn uses_auto_end(&self) -> bool {
+        self.auto_end
+    }
     pub fn enabled(&self) -> bool {
         self.available() && self.manual_enabled.unwrap_or(true)
     }

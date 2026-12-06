@@ -328,10 +328,18 @@ impl ArchiveDoc {
 
     /// 按 (类型, id) 合并：同一内容内按 rpid 去重，回复同理
     pub fn merge_video(&mut self, incoming: Video) {
+        self.merge_single_video(incoming, false);
+    }
+
+    pub fn merge_collected_video(&mut self, incoming: Video) {
+        self.merge_single_video(incoming, true);
+    }
+
+    fn merge_single_video(&mut self, incoming: Video, refresh_counts: bool) {
         let position = self.videos.iter().position(|video| {
             video.aid == incoming.aid && video.reply_type() == incoming.reply_type()
         });
-        Self::merge_video_at(&mut self.videos, incoming, position);
+        Self::merge_video_at(&mut self.videos, incoming, position, refresh_counts);
         self.finish_video_merge();
     }
 
@@ -348,12 +356,12 @@ impl ArchiveDoc {
             if position.is_none() {
                 positions.insert(key, self.videos.len());
             }
-            Self::merge_video_at(&mut self.videos, video, position);
+            Self::merge_video_at(&mut self.videos, video, position, false);
         }
         self.finish_video_merge();
     }
 
-    fn merge_video_at(videos: &mut Vec<Video>, mut incoming: Video, position: Option<usize>) {
+    fn merge_video_at(videos: &mut Vec<Video>, mut incoming: Video, position: Option<usize>, refresh_counts: bool) {
         let norm = |v: &Video| {
             if v.r#type.is_empty() {
                 "video".to_string()
@@ -425,6 +433,12 @@ impl ArchiveDoc {
                 match comments.get(&c.rpid).copied() {
                     Some(index) => {
                         let e = &mut existing.comments[index];
+                        if refresh_counts {
+                            if has_number(&c.raw["like"]) { e.like = c.like; }
+                            if has_number(&c.raw["rcount"]) || has_number(&c.raw["count"]) {
+                                e.reply_count = c.reply_count;
+                            }
+                        }
                         if e.raw.is_null() && !c.raw.is_null() {
                             e.raw = c.raw.clone();
                         }
@@ -448,6 +462,9 @@ impl ArchiveDoc {
                             match replies.get(&r.rpid).copied() {
                                 Some(index) => {
                                     let x = &mut e.replies[index];
+                                    if refresh_counts && has_number(&r.raw["like"]) {
+                                        x.like = r.like;
+                                    }
                                     if x.raw.is_null() && !r.raw.is_null() {
                                         x.raw = r.raw.clone();
                                     }
@@ -507,6 +524,10 @@ impl ArchiveDoc {
     }
 }
 
+fn has_number(value: &serde_json::Value) -> bool {
+    value.as_u64().is_some() || value.as_str().is_some_and(|text| text.parse::<u64>().is_ok())
+}
+
 pub fn now_text() -> String {
     chrono::Local::now()
         .format("%Y-%m-%dT%H:%M:%S%:z")
@@ -537,6 +558,28 @@ pub fn human_count(n: u64) -> String {
 #[cfg(test)]
 mod continuation_merge_tests {
     use super::*;
+
+    #[test]
+    fn collected_counts_refresh_without_erasing_missing_samples() {
+        let mut doc = ArchiveDoc::default();
+        let mut video = Video {
+            aid: 42,
+            comments: vec![Comment {
+                rpid: 1, like: 5, reply_count: 1,
+                replies: vec![Reply { rpid: 2, like: 8, ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        doc.merge_video(video.clone());
+        video.comments[0].raw = serde_json::json!({"like":0,"rcount":2});
+        video.comments[0].like = 0;
+        video.comments[0].reply_count = 2;
+        video.comments[0].replies[0].like = 0;
+        doc.merge_collected_video(video);
+        let saved = &doc.videos[0].comments[0];
+        assert_eq!((saved.like, saved.reply_count, saved.replies[0].like), (0, 2, 8));
+    }
     #[test]
     fn later_root_replaces_earlier_orphan_without_duplicating_reply() {
         let mut doc = ArchiveDoc::default();

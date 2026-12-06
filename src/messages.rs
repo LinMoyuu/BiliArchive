@@ -583,6 +583,10 @@ pub struct Options {
     pub to: u64,
     #[serde(default, alias = "own_comments")]
     pub interaction_recollect: bool,
+    #[serde(default)]
+    pub automatic_end: bool,
+    #[serde(default)]
+    pub auto_incremental: Option<bool>,
 }
 impl Options {
     pub fn parse(types: Vec<String>, from: &str, to: &str) -> Result<Self> {
@@ -590,7 +594,12 @@ impl Options {
             bail!("请至少选择一种消息类型")
         }
         let (from, to) = crate::message_dates::bounds(from, to)?;
-        Ok(Self { types, from, to, interaction_recollect: false })
+        Ok(Self { types, from, to, ..Default::default() })
+    }
+    fn same_scope(&self, other: &Self) -> bool {
+        self.types == other.types && self.from == other.from
+            && (self.to == other.to || (self.automatic_end && other.automatic_end))
+            && self.interaction_recollect == other.interaction_recollect
     }
     fn session_enabled(&self, session: &Session) -> bool {
         self.types.iter().any(|t| t == session_type(session))
@@ -641,6 +650,8 @@ struct Task {
     likes: BTreeMap<String, likes::LikeCursor>,
     #[serde(default, alias = "pending_own_comments")]
     pending_my_comments: bool,
+    #[serde(default)]
+    incremental_run: Option<crate::incremental::Run>,
 }
 pub fn validate_portable_task(value: Value, uid: u64, library_id: &str) -> Result<()> {
     let task: Task = serde_json::from_value(value).context("消息断点内容无效")?;
@@ -694,7 +705,7 @@ impl Task {
             if task.version != 2 || task.uid != uid {
                 bail!("消息断点版本或账号不匹配")
             }
-            if task.options == options
+            if task.options.same_scope(&options)
                 && task.library_id == crate::library::id_for_archive(Path::new(&archive_root))?
             {
                 task.path = path;
@@ -716,7 +727,15 @@ impl Task {
             sessions: BTreeMap::new(),
             likes: BTreeMap::new(),
             pending_my_comments: false,
+            incremental_run: None,
         })
+    }
+    fn like_in_scope(&self, item: &Item, options: &Options) -> bool {
+        item.ty == "likes" && (self.likes.contains_key(&item.id)
+            || (options.contains(item.timestamp) && within_overlap(item.timestamp, self.floor("likes"))))
+    }
+    fn floor(&self, category: &str) -> u64 {
+        self.incremental_run.as_ref().map_or(0, |run| run.floor(&crate::incremental::message_key(category)))
     }
     fn save(&self) -> Result<()> {
         crate::secure::write_config(&self.path, &serde_json::to_value(self)?)
@@ -900,6 +919,11 @@ fn private_item(v: &Value, s: &Session) -> Result<Item> {
         ..Default::default()
     })
 }
+fn feed_time(v: &Value) -> u64 {
+    ["like_time", "reply_time", "at_time", "time"].iter()
+        .map(|key| num(&v[key])).find(|time| *time > 0).unwrap_or(0)
+}
+
 fn feed_item(v: &Value, ty: &str) -> Result<Item> {
     let key = id(&v["id"]);
     if key.is_empty() {
@@ -927,11 +951,7 @@ fn feed_item(v: &Value, ty: &str) -> Result<Item> {
     collect_attachments(&v["item"], &mut attachments);
     let mut raw = v.clone();
     lossless(&mut raw);
-    let timestamp = ["like_time", "reply_time", "at_time", "time"]
-        .iter()
-        .map(|k| num(&v[k]))
-        .find(|n| *n > 0)
-        .unwrap_or(0);
+    let timestamp = feed_time(v);
     let comment = &raw["item"];
     let (my_comment_rpid, reply_rpid) = match (ty, comment["type"].as_str()) {
         ("replies", Some("reply")) => (
@@ -1241,11 +1261,23 @@ fn collect_my_comment_batch(
     Ok(())
 }
 
-fn my_comment_backlog(store: &Arc<Mutex<Store>>, options: &Options) -> Vec<crate::my_comments::Target> {
+fn my_comment_backlog(store: &Arc<Mutex<Store>>, options: &Options, task: &Task) -> Vec<crate::my_comments::Target> {
     store.lock().unwrap().doc.items.iter()
-        .filter(|item| options.item_enabled(item))
+        .filter(|item| options.item_enabled(item) && within_overlap(item.timestamp, task.floor(&item.ty)))
         .filter_map(crate::my_comments::target)
         .collect()
+}
+
+fn session_seconds(timestamp: u64) -> u64 {
+    match timestamp {
+        1_000_000_000_000_000.. => timestamp / 1_000_000,
+        1_000_000_000_000.. => timestamp / 1_000,
+        _ => timestamp,
+    }
+}
+
+fn within_overlap(timestamp: u64, floor: u64) -> bool {
+    timestamp == 0 || timestamp >= floor
 }
 
 fn crawl_run(
@@ -1258,7 +1290,8 @@ fn crawl_run(
     mut download: impl FnMut(&str, &Path) -> Result<()>,
     ctx: &mut CrawlContext<'_>,
 ) -> Result<Vec<String>> {
-    let archive_root = store.lock().unwrap().root.to_string_lossy().into_owned();
+    let root = store.lock().unwrap().root.clone();
+    let archive_root = root.to_string_lossy().into_owned();
     let resumable = if ctx.manual_paging {
         true
     } else {
@@ -1268,6 +1301,22 @@ fn crawl_run(
     let mut task = Task::open(uid, options.clone(), path.clone(), archive_root.clone())?;
     if !resumable {
         task = Task::fresh(uid, options.clone(), path, archive_root.clone())?;
+    }
+    let options = task.options.clone();
+    let is_new = task.feeds.is_empty() && task.lists.is_empty() && task.likes.is_empty()
+        && !task.pending_my_comments;
+    if is_new && task.incremental_run.is_none() && ctx.live && !ctx.manual_paging
+        && !options.interaction_recollect && options.from == 0 && (options.to == 0 || options.automatic_end)
+    {
+        if let Some(auto) = options.auto_incremental {
+            let keys = options.types.iter().map(|ty| crate::incremental::message_key(ty)).collect();
+            task.incremental_run = crate::incremental::Run::prepare(
+                &crate::archive::storage_root(&root), uid, auto, keys,
+            ).context(PersistFailure)?;
+        }
+    }
+    if let Some(run) = &task.incremental_run {
+        ctx.progress(run.summary(), "incremental");
     }
     task.save().context(PersistFailure)?;
     ctx.paging = Some(paging::Paging::open(
@@ -1348,6 +1397,11 @@ fn crawl_run(
     )?;
     errors.extend(report.errors);
     checkpoint_store(store, &task, "all")?;
+    if ctx.live && errors.is_empty() && !cancel.load(Ordering::SeqCst) {
+        if let Some(run) = &task.incremental_run {
+            run.commit(&crate::archive::storage_root(&root), uid).context(PersistFailure)?;
+        }
+    }
     if !ctx.live && !cancel.load(Ordering::SeqCst) && errors.is_empty() && task.path.exists() {
         std::fs::remove_file(&task.path)?;
     }
@@ -1365,7 +1419,7 @@ fn crawl_pass(
     task.summary_bounded |= options.from > 0 || options.to > 0;
     let mut errors = Vec::new();
     if task.pending_my_comments && !ctx.manual_paging {
-        let items = my_comment_backlog(store, options);
+        let items = my_comment_backlog(store, options, task);
         collect_my_comment_batch(store, task, &items, cancel, request, ctx)?;
     }
     for ty in options
@@ -1410,6 +1464,9 @@ fn crawl_pass(
                 let d = data(&response)?;
                 let body = if ty == "likes" { &d["total"] } else { d };
                 let mut raw = array(body, "items")?.to_vec();
+                let beyond = task.incremental_run.as_mut().is_some_and(|run| {
+                    run.beyond(&crate::incremental::message_key(ty), raw.iter().map(feed_time))
+                });
                 if ty == "likes" && cursor.id.is_empty() {
                     raw.extend_from_slice(array(&d["latest"], "items")?);
                 }
@@ -1457,7 +1514,7 @@ fn crawl_pass(
                 cursor = Cursor {
                     id: next_id,
                     time: next_time,
-                    done: end,
+                    done: end || beyond,
                 };
                 task.feeds.insert(ty.clone(), cursor.clone());
                 checkpoint_store(store, task, ty)?;
@@ -1478,7 +1535,7 @@ fn crawl_pass(
                     label(ty),
                     raw.len(),
                     count,
-                    if end { " · 遍历结束" } else { "" }
+                    if cursor.done { " · 遍历结束" } else { "" }
                 ));
             }
             Ok(())
@@ -1501,7 +1558,7 @@ fn crawl_pass(
         && !cancel.load(Ordering::SeqCst)
         && options.types.iter().any(|ty| matches!(ty.as_str(), "replies" | "likes"))
     {
-        let items = my_comment_backlog(store, options);
+        let items = my_comment_backlog(store, options, task);
         collect_my_comment_batch(store, task, &items, cancel, request, ctx)?;
     }
     if options.types.iter().any(|t| t == "likes") && !cancel.load(Ordering::SeqCst) {
@@ -1512,6 +1569,10 @@ fn crawl_pass(
         .iter()
         .any(|t| t == "private" || t == "groups")
     {
+        let known_sessions: BTreeSet<String> = if task.floor("private") > 0 || task.floor("groups") > 0 {
+            store.lock().unwrap().doc.items.iter().filter(|item| item.ty == "private")
+                .map(|item| item.session.clone()).collect()
+        } else { BTreeSet::new() };
         // All-session mode can ignore end_ts. Walk the disjoint pageable categories.
         for category in options.session_categories() {
             if !ctx.paging_allows(&paging::Target::List(category)) {
@@ -1540,10 +1601,15 @@ fn crawl_pass(
                             if !options.session_enabled(&s) {
                                 continue;
                             }
+                            // session_ts may be in microseconds. Unknown times always
+                            // trigger a read, as do conversations not yet archived.
+                            let time = session_seconds(s.timestamp);
+                            let floor = task.floor(session_type(&s));
+                            let unchanged = known_sessions.contains(&s.key) && !within_overlap(time, floor);
                             task.sessions.entry(s.key.clone()).or_insert(SessionTask {
                                 session: s.clone(),
                                 seq: 0,
-                                done: false,
+                                done: unchanged,
                             });
                             sessions.push(s);
                         }
@@ -1701,6 +1767,10 @@ fn crawl_pass(
                         && rows.iter().all(|r| {
                             num(&r["timestamp"]) > 0 && num(&r["timestamp"]) < options.from
                         });
+                    let category = session_type(&st.session);
+                    let beyond = task.incremental_run.as_mut().is_some_and(|run| {
+                        run.beyond_for(&crate::incremental::message_key(category), &format!("session:{key}"), rows.iter().map(|row| session_seconds(num(&row["timestamp"]))))
+                    });
                     let end = !yes(&d["has_more"]) || older;
                     if !end
                         && (rows.is_empty()
@@ -1718,7 +1788,7 @@ fn crawl_pass(
                     }
                     seen.insert(next);
                     st.seq = next;
-                    st.done = end;
+                    st.done = end || beyond;
                     task.sessions.insert(key.clone(), st.clone());
                     checkpoint_store(store, task, &key)?;
                     ctx.record_collection(store, uid, saved);
@@ -2199,6 +2269,93 @@ mod crawl_tests {
         assert_eq!(detail_calls, 1);
         assert!(!path.exists());
     }
+    #[test]
+    fn incremental_private_checks_all_lists_but_skips_known_inactive_conversations() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = state(temp.path());
+        let path = temp.path().join("task.json");
+        let options = Options::parse(vec!["private".into()], "", "").unwrap();
+        let root = store.lock().unwrap().root.to_string_lossy().into_owned();
+        let mut task = Task::fresh(12, options.clone(), path.clone(), root).unwrap();
+        task.incremental_run = Some(crate::incremental::Run::for_test(
+            crate::incremental::message_key("private"), 1_700_000_000,
+        ));
+        task.save().unwrap();
+        let historical = session(&json!({"talker_id":2,"session_type":1,"name":"known"})).unwrap().unwrap();
+        merge_page(&store, 12, vec![historical.clone()], vec![
+            private_item(&json!({"msg_key":99,"msg_seqno":1,"timestamp":1690000000,
+                "content":"saved"}), &historical).unwrap(),
+        ]).unwrap();
+        let mut history = Vec::new();
+        let mut lists = 0;
+        let errors = crawl_at(&store, 12, options, &AtomicBool::new(false), path, |url| {
+            if url.contains("get_sessions") {
+                lists += 1;
+                let sessions = if url.contains("session_type=1&") {
+                    json!([
+                        {"talker_id":2,"session_type":1,"name":"known","session_ts":1690000000000000u64},
+                        {"talker_id":3,"session_type":1,"name":"recent","session_ts":1710000000000000u64},
+                        {"talker_id":4,"session_type":1,"name":"unknown"}
+                    ])
+                } else { json!([]) };
+                Ok(json!({"code":0,"data":{"session_list":sessions,"has_more":false}}))
+            } else {
+                assert!(url.contains("fetch_session_msgs"), "{url}");
+                let id = if url.contains("talker_id=3&") { 3 } else {
+                    assert!(url.contains("talker_id=4&"), "{url}");
+                    4
+                };
+                history.push(id);
+                Ok(json!({"code":0,"data":{"has_more":false,"messages":[]}}))
+            }
+        }, |_, _| Ok(()), |_| {}).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(lists, 4);
+        assert_eq!(history, [3, 4]);
+    }
+
+    #[test]
+    fn incremental_notice_resumes_at_the_saved_cursor_and_stops_at_the_overlap() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = state(temp.path());
+        let path = temp.path().join("task.json");
+        let options = Options::parse(vec!["mentions".into()], "", "").unwrap();
+        let root = store.lock().unwrap().root.to_string_lossy().into_owned();
+        let seed = || {
+            let mut task = Task::fresh(12, options.clone(), path.clone(), root.clone()).unwrap();
+            task.incremental_run = Some(crate::incremental::Run::for_test(
+                crate::incremental::message_key("mentions"), 100,
+            ));
+            task.save().unwrap();
+        };
+        let cancel = AtomicBool::new(false);
+        seed();
+        let first = |url: &str| {
+            assert!(url.contains("at_time=0"), "{url}");
+            Ok(json!({"code":0,"data":{"items":[{"id":30,"at_time":200},{"id":29,"at_time":100}],
+                "cursor":{"id":29,"time":100,"is_end":false}}}))
+        };
+        crawl_at(&store, 12, options.clone(), &cancel, path.clone(), |url| {
+            cancel.store(true, Ordering::SeqCst);
+            first(url)
+        }, |_, _| Ok(()), |_| {}).unwrap();
+        assert!(path.exists());
+        cancel.store(false, Ordering::SeqCst);
+        let second = |url: &str| {
+            assert!(url.contains("id=29&at_time=100"), "{url}");
+            Ok(json!({"code":0,"data":{"items":[{"id":28,"at_time":100},{"id":27,"at_time":99}],
+                "cursor":{"id":27,"time":99,"is_end":false}}}))
+        };
+        assert!(crawl_at(&store, 12, options.clone(), &cancel, path.clone(), second,
+            |_, _| Ok(()), |_| {}).unwrap().is_empty());
+        assert!(!path.exists());
+        seed();
+        assert!(crawl_at(&store, 12, options.clone(), &cancel, path.clone(), |url| {
+            if url.contains("at_time=0") { first(url) } else { second(url) }
+        }, |_, _| Ok(()), |_| {}).unwrap().is_empty());
+        assert_eq!(store.lock().unwrap().doc.items.len(), 4);
+    }
+
     #[test]
     fn pause_resume_and_repeated_cursor_use_temporary_checkpoints() {
         let temp = tempfile::tempdir().unwrap();

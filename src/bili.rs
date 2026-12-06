@@ -1,5 +1,5 @@
 use crate::model::{ts_text, Comment, Reply, Video};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use md5::{Digest, Md5};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -394,6 +394,7 @@ impl Bili {
         self.comments_of_resume(
             video,
             include_replies,
+            0,
             cancel,
             &mut crate::checkpoint::Cursor::default(),
             |v, _| {
@@ -407,6 +408,7 @@ impl Bili {
         &mut self,
         video: &mut Video,
         include_replies: bool,
+        cutoff: u64,
         cancel: &AtomicBool,
         progress: &mut crate::checkpoint::Cursor,
         mut on_page: impl FnMut(&Video, &crate::checkpoint::Cursor) -> Result<()>,
@@ -485,26 +487,23 @@ impl Bili {
                 }
             }
 
-            let mut is_end = true;
-            if let Some(cursor) = data.get("cursor") {
-                is_end = cursor["is_end"].as_bool().unwrap_or(true);
+            let beyond = progress.time_order.beyond(cutoff, data["replies"].as_array().into_iter()
+                .flatten().map(|reply| num(&reply["ctime"])));
+            let cursor = &data["cursor"];
+            let is_end = cursor["is_end"].as_bool().context("评论分页缺少有效结束标记")?;
+            if !is_end {
                 let next = cursor["pagination_reply"]["next_offset"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                if next.is_empty() {
-                    is_end = true;
-                } else {
-                    offset = next;
+                    .as_str().filter(|value| !value.is_empty())
+                    .context("评论分页缺少下一页游标")?;
+                if next == progress.offset {
+                    bail!("评论游标未推进，已保留进度，请稍后重试");
                 }
-            }
-            if !is_end && offset == progress.offset {
-                bail!("评论游标未推进，已保留进度，请稍后重试");
+                offset = next.into();
             }
             progress.offset = offset.clone();
-            progress.main_done = is_end;
+            progress.main_done = is_end || beyond;
             on_page(video, progress)?;
-            if is_end {
+            if progress.main_done {
                 break;
             }
             std::thread::sleep(self.next_pause());
@@ -1025,7 +1024,11 @@ impl Bili {
         let total_value=&v["data"]["page"]["total"];
         let total=total_value.as_u64().or_else(||total_value.as_str().and_then(|n|n.parse().ok())).ok_or_else(||anyhow!("类型总数响应缺少有效 total"))?;
         let empty = Vec::new();
-        let list = v["data"]["list"].as_array().unwrap_or(&empty);
+        let list = match v["data"]["list"].as_array() {
+            Some(list) => list,
+            None if total == 0 && v["data"]["list"].is_null() => &empty,
+            None => bail!("评论列表响应缺少有效列表"),
+        };
         // 我们以 type=ty 分类请求，每行的内容类型就是 ty 本身。
         // 返回体里的 `type` 是评论对象类型（常常恒为 1），不能直接拿来当内容类型，
         // 否则动态/专栏/音频评论会被误判成视频。统一用请求时的 ty 覆盖。

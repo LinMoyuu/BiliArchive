@@ -44,6 +44,8 @@ pub struct Cursor {
     pub offset: String,
     pub main_done: bool,
     pub replies: BTreeMap<u64, u64>, // next page; zero means completed
+    #[serde(default)]
+    pub time_order: crate::incremental::NewestFirst,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,6 +68,8 @@ pub struct Task {
     pub targets: Vec<Video>,
     pub cursors: BTreeMap<String, Cursor>,
     pub done: Vec<String>,
+    #[serde(default)]
+    pub incremental_run: Option<crate::incremental::Run>,
 }
 
 pub fn key(v: &Video) -> String {
@@ -100,6 +104,7 @@ impl Task {
             targets,
             cursors: BTreeMap::new(),
             done: vec![],
+            incremental_run: None,
         }
     }
     pub fn id(&self) -> String {
@@ -145,7 +150,7 @@ impl Task {
         }
         Ok(task)
     }
-    pub fn resume(self) -> Result<Self> {
+    pub fn resume(mut self, archive_root: &Path, auto: bool) -> Result<Self> {
         let path = self.path()?;
         if path.exists() {
             let old = Self::load(&path)?;
@@ -154,6 +159,13 @@ impl Task {
             }
             Ok(old)
         } else {
+            let keys = if self.mode == "all" {
+                self.ranges.iter().filter(|(_, range)| range.enabled && range.from == 1 && range.to == 0)
+                    .map(|(&ty, _)| crate::incremental::creator_key(ty, self.include_replies)).collect()
+            } else {
+                self.targets.iter().map(|v| crate::incremental::work_key(v.reply_type(), v.aid, self.include_replies)).collect()
+            };
+            self.incremental_run = crate::incremental::Run::prepare(archive_root, self.uid, auto, keys)?;
             Ok(self)
         }
     }

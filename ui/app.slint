@@ -672,7 +672,13 @@ component WorkspacePicker inherits Rectangle {
                         Text { text: value == 0 ? "稿件评论" : "消息归档"; color: Theme.text; font-size: Theme.font-section; font-weight: 700; }
                         Text { text: value == 0 ? "稿件评论" : "私信、粉丝团与互动通知"; color: Theme.muted; font-size: Theme.font-hint; }
                     }
-                    Text { x: parent.width - 26px; width: 20px; height: parent.height; text: root.current == value ? "✓" : ""; color: Theme.accent-dark; vertical-alignment: center; }
+                    Path {
+                        visible: root.current == value;
+                        x: parent.width - 26px; y: (parent.height - self.height) / 2;
+                        width: 14px; height: 11px; viewbox-width: 14; viewbox-height: 11;
+                        fill: transparent; stroke: Theme.accent-dark; stroke-width: 2px;
+                        commands: "M1 5 L5 9 L13 1";
+                    }
                     TouchArea { mouse-cursor: pointer; clicked => { root.chosen(value); menu.close(); } }
                 }
             }
@@ -817,6 +823,8 @@ export component AppWindow inherits Window {
     out property <length> settings-dialog-height;
     in-out property <int> workspace: 0;
     callback workspace-chosen(int);
+    in-out property <bool> comment-auto-incremental: true;
+    in-out property <bool> message-auto-incremental: true;
     in-out property <bool> message-private: true;
     in-out property <bool> message-groups: false;
     in-out property <bool> message-groups-confirm: false;
@@ -1379,7 +1387,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 Text { text: "抓取范围"; color: Theme.faint; font-size: Theme.font-hint; vertical-alignment: center; }
                                 Text {
-                                    text: root.scope == 0 ? "各类型独立页码 · 10 条/页" : "勾选稿件的全部评论";
+                                    text: root.comment-auto-incremental ? "有基线则增量，否则按范围采集" : (root.scope == 0 ? "各类型独立页码 · 10 条/页" : "勾选稿件的全部评论");
                                     color: Theme.text;
                                     font-size: Theme.font-body;
                                     font-weight: 600;
@@ -1388,7 +1396,11 @@ export component AppWindow inherits Window {
                             }
 
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-
+                            Btn {
+                                text: root.comment-auto-incremental ? "自动增量" : "全量采集";
+                                width: 88px; enabled: !root.busy && !root.loading-local && !root.has-resume;
+                                clicked => { root.comment-auto-incremental = !root.comment-auto-incremental; }
+                            }
                         }
 
                         Rectangle { height: 1px; background: #F1F3F8; }
@@ -1527,8 +1539,13 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             height: 32px;
                             spacing: 8px;
-                            Text { min-width: 0px; overflow: elide; text: "消息与附件自动归档"; color: Theme.muted; font-size: Theme.font-body; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { min-width: 0px; overflow: elide; text: root.message-auto-incremental ? "有基线则增量，否则按范围采集" : "消息与附件自动归档"; color: Theme.muted; font-size: Theme.font-body; horizontal-stretch: 1; vertical-alignment: center; }
 
+                            Btn {
+                                text: root.message-auto-incremental ? "自动增量" : "全量采集";
+                                width: 88px; enabled: !root.busy && !root.loading-local && !root.message-has-resume;
+                                clicked => { root.message-auto-incremental = !root.message-auto-incremental; }
+                            }
                             Btn { text: "重试NG项[" + root.message-ng-count + "]"; width: 110px; enabled: !root.busy && root.account-logged-in && root.message-ng-count > 0; clicked => {root.message-retry-ng();} }
                             Btn { text: "处理附件"; width: 78px; enabled: !root.busy && root.message-attachments-pending > 0; clicked => {root.message-attachments();} }
                         }

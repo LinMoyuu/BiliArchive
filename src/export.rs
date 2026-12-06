@@ -88,7 +88,7 @@ pub fn persist_comments(
     checkpoint: impl FnOnce() -> Result<()>,
 ) -> Result<usize> {
     for video in videos {
-        export_item_for(root, video, account)?;
+        save_item_for(root, video, account, true)?;
     }
     checkpoint()?;
     Ok(videos.len())
@@ -99,6 +99,10 @@ pub fn export_item(root: &Path, video: &Video) -> Result<std::path::PathBuf> {
     export_item_for(root, video, crate::archive::account())
 }
 pub fn export_item_for(root: &Path, video: &Video, account: u64) -> Result<std::path::PathBuf> {
+    save_item_for(root, video, account, false)
+}
+
+fn save_item_for(root: &Path, video: &Video, account: u64, collected: bool) -> Result<std::path::PathBuf> {
     let path = item_path_for(root, video, account)?;
     let mut doc = if path.exists() {
         let old = load_doc(&path)?;
@@ -121,7 +125,11 @@ pub fn export_item_for(root: &Path, video: &Video, account: u64) -> Result<std::
     } else {
         ArchiveDoc::default()
     };
-    doc.merge_video(video.clone());
+    if collected {
+        doc.merge_collected_video(video.clone());
+    } else {
+        doc.merge_video(video.clone());
+    }
     doc.meta.exported_at = crate::model::now_text();
     crate::archive::write(
         &path,
