@@ -722,11 +722,12 @@ function renderMyComment(i){
  const target=location?focusedComment(location,routeID(i.id)):'';
  const source=(i.sources||[]).map(type=>type==='replies'?'回复':'点赞').join('、');
  const pictures=myCommentImages(detail);
+ const ip=detail?.ip_location?`<span>IP属地：${esc(detail.ip_location)}</span>`:'';
  const replies=i.reply_total!=null?`<span>回复 ${esc(i.reply_total)}</span>`:`<span>已归档回复 ${esc(i.reply_count||0)}</span>`;
  const likes=i.like_count!=null?`<span>${i.like_count_from_notification?'通知点赞':'被赞'} ${esc(i.like_count)}</span>`:'';
  const opened=i.reply_count?`<details data-my-comment="${esc(i.id)}"><summary>已归档的回复（${esc(i.reply_count)}）</summary><div data-my-comment-replies></div><small data-my-comment-error role="status"></small><button type="button" data-my-comment-more>加载回复</button></details>`:'';
  const text=i.text||(pictures?'':'评论正文未归档');
- return `<article class="reply-notice my-comment"><div class="reply-content"><div class="reply-heading">${subjectHTML(i,'my-comment',source)||commentSource(source)}${detail?'':'<span>仅有通知摘要</span>'}</div><div class="reply-body">${esc(text)}</div>${pictures}<div class="reply-footer">${detail?.timestamp?`<time>发布于 ${esc(replyTime(detail.timestamp))}</time>`:''}<time>最近互动 ${esc(replyTime(i.timestamp))}</time>${replies}${likes}${link(target,target.includes('#reply')?'查看评论':'查看主题')}</div>${opened}</div></article>`;
+ return `<article class="reply-notice my-comment"><div class="reply-content"><div class="reply-heading">${subjectHTML(i,'my-comment',source)||commentSource(source)}${detail?'':'<span>仅有通知摘要</span>'}</div><div class="reply-body">${esc(text)}</div>${pictures}<div class="reply-footer">${detail?.timestamp?`<time>发布于 ${esc(replyTime(detail.timestamp))}</time>`:''}<time>最近互动 ${esc(replyTime(i.timestamp))}</time>${ip}${replies}${likes}${link(target,target.includes('#reply')?'查看评论':'查看主题')}</div>${opened}</div></article>`;
 }
 function renderItem(i){return i.type==='replies'?renderReply(i):i.type==='likes'?renderLikeNotice(i):i.type==='my_comments'?renderMyComment(i):renderNotice(i)}
 function bindMyComments(root){

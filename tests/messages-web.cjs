@@ -28,6 +28,9 @@ assert.equal(vm.runInContext('safeURL("javascript:alert(1)")',ctx),'');assert.eq
 const myCommentFixture={id:'18446744073709551614',type:'my_comments',reply_count:1,sources:['likes','replies'],text:'<完整正文>',my_comment:{text:'<完整正文>',timestamp:1700000000},raw:{item:{native_uri:'bilibili://video/42?comment_root_id=7&comment_secondary_id=9'}}};
 ctx.myCommentFixture=myCommentFixture;
 const ownHTML=vm.runInContext('renderItem(myCommentFixture)',ctx);
+assert(!ownHTML.includes('IP属地'));
+ctx.withLocation={...myCommentFixture,my_comment:{...myCommentFixture.my_comment,ip_location:'<上海>'}};
+assert(vm.runInContext('renderItem(withLocation)',ctx).includes('IP属地：&lt;上海&gt;'));
 assert(ownHTML.includes('已归档的回复（1）'));
 assert(ownHTML.includes('&lt;完整正文&gt;'));
 assert(ownHTML.includes('#reply18446744073709551614'));

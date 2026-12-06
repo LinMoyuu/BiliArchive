@@ -59,6 +59,10 @@ pub struct Detail {
     like_count: Option<u64>,
     #[serde(default)]
     counts_sampled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ip_location: String,
+    #[serde(default)]
+    ip_location_sampled: bool,
 }
 
 pub fn path(root: &Path, rpid: &str) -> PathBuf {
@@ -211,7 +215,7 @@ pub fn collect(
         let existing = read(root, uid, rpid);
         if existing
             .as_ref()
-            .is_some_and(|detail| detail.counts_sampled)
+            .is_some_and(|detail| detail.counts_sampled && detail.ip_location_sampled)
         {
             continue;
         }
@@ -262,6 +266,8 @@ pub fn collect(
             reply_count: None,
             like_count: None,
             counts_sampled: false,
+            ip_location: String::new(),
+            ip_location_sampled: false,
         });
         detail.reply_count = count(&reply["rcount"])
             .max(count(&reply["count"]))
@@ -271,6 +277,11 @@ pub fn collect(
             .filter(|time| *time > 0)
             .unwrap_or(detail.timestamp);
         detail.counts_sampled = true;
+        let ip_location = crate::bili::location_of(reply);
+        if !ip_location.is_empty() {
+            detail.ip_location = ip_location;
+        }
+        detail.ip_location_sampled = true;
         write(root, &detail)
             .with_context(|| format!("保存评论 {rpid} 失败"))
             .context(crate::messages::PersistFailure)?;
@@ -591,7 +602,7 @@ mod tests {
         assert_eq!(collect(&root, 12, &[target(&item).unwrap()], &mut BTreeSet::new(), |_, url| {
             assert!(url.contains("root=123&rpid=123"));
             assert!(!url.contains("seek_rpid"));
-            Ok(json!({"data":{"root":{"rpid":"123","member":{"mid":"12"},"ctime":1700000000,"content":{"pictures":[{"img_src":"//i0.hdslb.com/photo/a"},{"img_src":"","img_url":"http://i0.hdslb.com/photo/b"}]}}}}))
+            Ok(json!({"data":{"root":{"rpid":"123","member":{"mid":"12"},"ctime":1700000000,"reply_control":{"location":"IP属地：上海"},"content":{"pictures":[{"img_src":"//i0.hdslb.com/photo/a"},{"img_src":"","img_url":"http://i0.hdslb.com/photo/b"}]}}}}))
         }, || false).unwrap(), 0);
         let zip = work.path().join("bundle.zip");
         crate::portable_zip::create(
@@ -607,6 +618,7 @@ mod tests {
         let detail = read(&restored.join("archive-v1/12/messages"), 12, "123").unwrap();
         assert!(detail.text.is_empty());
         assert_eq!(detail.timestamp, 1700000000);
+        assert_eq!(detail.ip_location, "上海");
         assert_eq!(
             detail.images,
             [
@@ -618,7 +630,7 @@ mod tests {
         let restored_file = path(&restored_root, "123");
         let mut previous = serde_json::to_value(&detail).unwrap();
         previous["format"] = json!(PREVIOUS_FORMAT);
-        for key in ["counts_sampled", "reply_count", "like_count"] {
+        for key in ["counts_sampled", "reply_count", "like_count", "ip_location_sampled"] {
             previous.as_object_mut().unwrap().remove(key);
         }
         crate::secure::write_config(&restored_file, &previous).unwrap();
@@ -640,13 +652,34 @@ mod tests {
             || false,
         )
         .unwrap();
-        let rewritten: Value =
-            serde_json::from_slice(&std::fs::read(restored_file).unwrap()).unwrap();
+        let mut rewritten: Value =
+            serde_json::from_slice(&std::fs::read(&restored_file).unwrap()).unwrap();
         assert_eq!(rewritten["format"], FORMAT);
         assert_eq!(rewritten["like_count"], 0);
         assert_eq!(rewritten["reply_count"], 7);
+        assert_eq!(rewritten["ip_location"], "上海");
+        assert_eq!(rewritten["ip_location_sampled"], true);
         assert_eq!(rewritten["timestamp"], 1700000000);
         assert_eq!(rewritten["images"].as_array().unwrap().len(), 2);
+
+        // This represents an older file with counts already sampled and no location data.
+        let old = rewritten.as_object_mut().unwrap();
+        old.remove("ip_location");
+        old.remove("ip_location_sampled");
+        crate::secure::write_config(&restored_file, &rewritten).unwrap();
+        let targets = [super::target(&item).unwrap()];
+        let mut requests = 0;
+        for _ in 0..2 {
+            collect(&restored_root, 12, &targets, &mut BTreeSet::new(), |_, _| {
+                requests += 1;
+                Ok(json!({"data":{"root":{"rpid":123,"member":{"mid":12}}}}))
+            }, || false).unwrap();
+        }
+        assert_eq!(requests, 1);
+        let checked = read(&restored_root, 12, "123").unwrap();
+        assert!(checked.ip_location.is_empty());
+        assert!(checked.ip_location_sampled);
+        assert_eq!(checked.like_count, Some(0));
     }
 
     #[test]
@@ -696,6 +729,8 @@ mod tests {
                 reply_count: Some(reply_count),
                 like_count: Some(like_count),
                 counts_sampled: true,
+                ip_location: String::new(),
+                ip_location_sampled: true,
             })
         };
         for (key, expected) in [
@@ -849,9 +884,9 @@ mod tests {
             assert_eq!(id, rpid);
             assert!(url.contains("root=123"));
             Ok(json!({"data":{"root":{"rpid":"123","member":{"mid":"12"},
-                "content":{"message":"other root"},"replies":[
-                {"rpid":rpid,"member":{"mid":"4"},"content":{"message":"wrong author"}},
-                {"rpid":rpid,"member":{"mid":"12"},"content":{"message":"完整正文"}}
+                "content":{"message":"other root"},"reply_control":{"location":"IP属地：北京"},"replies":[
+                {"rpid":rpid,"member":{"mid":"4"},"reply_control":{"location":"IP属地：天津"},"content":{"message":"wrong author"}},
+                {"rpid":rpid,"member":{"mid":"12"},"reply_control":{"ip_location":"IP属地: 广东"},"content":{"message":"完整正文"}}
             ]}}}))
         };
         assert_eq!(
@@ -885,6 +920,7 @@ mod tests {
         });
         assert_eq!(total, 1);
         assert_eq!(rows[0]["text"], "完整正文");
+        assert_eq!(rows[0]["my_comment"]["ip_location"], "广东");
         assert_eq!(rows[0]["sources"], json!(["likes", "replies"]));
         assert_eq!(rows[0]["reply_count"], 1);
         let (_, rows) = page(&items, "", Order::default(), 0, 50, |_| None);

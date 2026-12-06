@@ -807,7 +807,7 @@ fn avatar_url(member: &Value) -> String {
 }
 
 /// IP 属地：公开评论接口放在 reply_control.location，值形如「IP属地：上海」
-fn location_of(v: &Value) -> String {
+pub(crate) fn location_of(v: &Value) -> String {
     let raw = v["reply_control"]["location"]
         .as_str()
         .or_else(|| v["reply_control"]["ip_location"].as_str())
