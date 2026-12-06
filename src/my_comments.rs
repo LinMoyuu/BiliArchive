@@ -672,7 +672,7 @@ mod tests {
         for _ in 0..2 {
             collect(&restored_root, 12, &targets, &mut BTreeSet::new(), |_, _| {
                 requests += 1;
-                Ok(json!({"data":{"root":{"rpid":123,"member":{"mid":12}}}}))
+                Ok(json!({"data":{"root":{"rpid":123,"member":{"mid":12},"content":{"message":"valid comment"}}}}))
             }, || false).unwrap();
         }
         assert_eq!(requests, 1);
