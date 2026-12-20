@@ -7,12 +7,13 @@ use std::{
     sync::Mutex,
 };
 
-const LOOKBACK_SECONDS: u64 = 7 * 24 * 60 * 60;
+const BASELINE_VERSION: u32 = 2;
 static BASELINE_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
-    pub started_at: u64,
+    #[serde(default)]
+    version: u32,
     floors: BTreeMap<String, u64>,
     #[serde(default)]
     order: BTreeMap<String, NewestFirst>,
@@ -40,7 +41,7 @@ impl NewestFirst {
             nonempty = true;
             self.oldest = Some(time);
         }
-        nonempty && self.oldest.is_some_and(|oldest| oldest < cutoff)
+        nonempty && self.oldest.is_some_and(|oldest| oldest <= cutoff)
     }
 }
 
@@ -48,6 +49,20 @@ impl NewestFirst {
 struct Baseline {
     version: u32,
     covered_through: BTreeMap<String, u64>,
+}
+
+impl Baseline {
+    fn empty() -> Self {
+        Self {
+            version: BASELINE_VERSION,
+            covered_through: BTreeMap::new(),
+        }
+    }
+}
+
+/// A zero floor means no incremental filter. Unknown times cannot prove a record is new.
+pub fn after_full(timestamp: u64, floor: u64) -> bool {
+    floor == 0 || timestamp > floor
 }
 
 pub fn now() -> u64 {
@@ -65,13 +80,14 @@ fn read(path: &Path) -> Result<Baseline> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let baseline: Baseline = serde_json::from_slice(&bytes).context("增量基线损坏")?;
-            anyhow::ensure!(baseline.version == 1, "增量基线版本不支持");
+            if baseline.version == 1 {
+                // v1 mixed full and incremental watermarks; their provenance cannot be recovered.
+                return Ok(Baseline::empty());
+            }
+            anyhow::ensure!(baseline.version == BASELINE_VERSION, "增量基线版本不支持");
             Ok(baseline)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Baseline {
-            version: 1,
-            covered_through: BTreeMap::new(),
-        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Baseline::empty()),
         Err(error) => Err(error.into()),
     }
 }
@@ -109,12 +125,12 @@ impl Run {
                     .get(&key)
                     .copied()
                     .filter(|time| use_incremental && *time <= started_at)
-                    .map_or(0, |time| time.saturating_sub(LOOKBACK_SECONDS));
+                    .unwrap_or(0);
                 (key, floor)
             })
             .collect();
         Self {
-            started_at,
+            version: BASELINE_VERSION,
             floors,
             order: BTreeMap::new(),
         }
@@ -123,7 +139,7 @@ impl Run {
     #[cfg(test)]
     pub(crate) fn for_test(key: String, floor: u64) -> Self {
         Self {
-            started_at: floor + LOOKBACK_SECONDS,
+            version: BASELINE_VERSION,
             floors: BTreeMap::from([(key, floor)]),
             order: BTreeMap::new(),
         }
@@ -161,15 +177,18 @@ impl Run {
     }
 
     pub fn commit(&self, root: &Path, uid: u64) -> Result<()> {
-        self.commit_to(&baseline_path(root, uid)?)
+        self.commit_to(&baseline_path(root, uid)?, now())
     }
 
-    fn commit_to(&self, path: &Path) -> Result<()> {
+    fn commit_to(&self, path: &Path, completed_at: u64) -> Result<()> {
+        if self.version != BASELINE_VERSION || self.floors.values().all(|floor| *floor != 0) {
+            return Ok(());
+        }
         let _guard = BASELINE_WRITE.lock().unwrap();
         let mut baseline = read(path)?;
-        for key in self.floors.keys() {
+        for (key, _) in self.floors.iter().filter(|(_, floor)| **floor == 0) {
             let covered = baseline.covered_through.entry(key.clone()).or_default();
-            *covered = (*covered).max(self.started_at);
+            *covered = (*covered).max(completed_at);
         }
         crate::secure::write_config(path, &serde_json::to_value(baseline)?)
     }
@@ -192,10 +211,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equal_timestamp_is_included_and_bad_order_disables_early_exit() {
+    fn boundary_timestamp_is_excluded_and_bad_order_disables_early_exit() {
         let mut order = NewestFirst::default();
-        assert!(!order.beyond(100, [130, 100]));
-        assert!(order.beyond(100, [100, 99]));
+        assert!(order.beyond(100, [130, 100]));
+        assert!(after_full(101, 100));
+        assert!(!after_full(100, 100));
+        assert!(!after_full(0, 100));
         let mut order = NewestFirst::default();
         assert!(!order.beyond(100, [150, 110]));
         assert!(!order.beyond(100, [120, 50]));
@@ -204,24 +225,36 @@ mod tests {
     }
 
     #[test]
-    fn mixed_scopes_use_only_committed_coverage_and_keep_a_seven_day_overlap() {
+    fn only_full_scopes_update_their_completion_boundary() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("baseline.json");
         let another = tmp.path().join("another-account.json");
         let full = Run::from_baseline(1_000_000, read(&path).unwrap(), false, vec!["video".into()]);
         assert_eq!(full.floor("video"), 0);
-        full.commit_to(&path).unwrap();
+        full.commit_to(&path, 1_010_000).unwrap();
         let next = Run::from_baseline(
             1_200_000,
             read(&path).unwrap(),
             true,
             vec!["video".into(), "likes".into()],
         );
-        assert_eq!(next.floor("video"), 1_000_000 - LOOKBACK_SECONDS);
+        assert_eq!(next.floor("video"), 1_010_000);
         assert_eq!(next.floor("likes"), 0);
         let restored: Run = serde_json::from_value(serde_json::to_value(&next).unwrap()).unwrap();
         assert_eq!(restored.floor("video"), next.floor("video"));
-        assert_eq!(read(&path).unwrap().covered_through["video"], 1_000_000);
+        next.commit_to(&path, 1_210_000).unwrap();
+        let baseline = read(&path).unwrap();
+        assert_eq!(baseline.covered_through["video"], 1_010_000);
+        assert_eq!(baseline.covered_through["likes"], 1_210_000);
         assert!(read(&another).unwrap().covered_through.is_empty());
+    }
+
+    #[test]
+    fn legacy_baseline_cannot_authorize_an_incremental_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("baseline.json");
+        std::fs::write(&path, br#"{"version":1,"covered_through":{"video":100}}"#).unwrap();
+        let run = Run::from_baseline(200, read(&path).unwrap(), true, vec!["video".into()]);
+        assert_eq!(run.floor("video"), 0);
     }
 }

@@ -1161,9 +1161,7 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                     }
                     let mut cursor = task.cursors.get(&key).cloned().unwrap_or_default();
                     log_foot(&shared, &ui, format!("采集：{}", video.display_title()));
-                    let floor = task.incremental_run.as_ref().map_or(0, |run| {
-                        run.floor(&incremental::work_key(video.reply_type(), video.aid, cfg.include_replies))
-                    });
+                    let floor = task.selected_floor(&video);
                     let result = client.comments_of_resume(
                         &mut video,
                         cfg.include_replies,
@@ -1176,12 +1174,13 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                             }
                             let mut next=task.clone();
                             next.targets[index]=v.clone();next.cursors.insert(key.clone(),cursor.clone());
-                            persist_comment_progress(&output_root,&next,std::slice::from_ref(v))?;
-                            record_comment_collection(&output_root, uid, !v.comments.is_empty(), &shared, &ui);
+                            let archived = next.selected_archive(v.clone());
+                            persist_comment_progress(&output_root,&next,std::slice::from_ref(&archived))?;
+                            record_comment_collection(&output_root, uid, !archived.comments.is_empty(), &shared, &ui);
                             task=next;
                             active_task(&shared, &ui, &task);
                             {
-                                shared.doc.lock().unwrap().merge_collected_video(v.clone());
+                                shared.doc.lock().unwrap().merge_collected_video(archived);
                             }
                             let progress = format!(
                                 "稿件 {}/{} · 已保存 {} 条主评论 / {} 条回复",
@@ -1193,15 +1192,16 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
                             Ok(())
                         },
                     );
-                    shared.doc.lock().unwrap().merge_collected_video(video.clone());
+                    let archived = task.selected_archive(video.clone());
+                    shared.doc.lock().unwrap().merge_collected_video(archived.clone());
                     match result {
                         Ok(())=>{
                             let mut next=task.clone();next.targets[index]=video.clone();next.cursors.insert(key.clone(),cursor);next.done.push(key);
-                            if let Err(error)=persist_comment_progress(&output_root,&next,std::slice::from_ref(&video)) {
+                            if let Err(error)=persist_comment_progress(&output_root,&next,std::slice::from_ref(&archived)) {
                                 failure = Some(error);
                                 break;
                             }
-                            record_comment_collection(&output_root, uid, !video.comments.is_empty(), &shared, &ui);
+                            record_comment_collection(&output_root, uid, !archived.comments.is_empty(), &shared, &ui);
                             task=next;
                             log_foot(&shared, &ui, format!("已保存稿件 {}/{} · {}",
                                 task.done.len(), task.targets.len(), video.display_title()));

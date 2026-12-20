@@ -175,7 +175,13 @@ impl Task {
     pub fn accept(&mut self, ty: u32, page: u64, rows: Vec<bili::CommentRow>, total: u64) {
         let n = rows.len();
         let mut seen: HashSet<_> = self.rows.iter().map(|r| (r.ty, r.oid, r.rpid)).collect();
+        let floor = self.incremental_run.as_ref().map_or(0, |run| {
+            run.floor(&crate::incremental::creator_key(ty, self.include_replies))
+        });
         for row in rows {
+            if !crate::incremental::after_full(row.ctime.max(0) as u64, floor) {
+                continue;
+            }
             if seen.insert((row.ty, row.oid, row.rpid)) {
                 self.rows.push(row);
             }
@@ -199,12 +205,34 @@ impl Task {
             self.targets.iter().all(|v| self.done.contains(&key(v)))
         }
     }
+    pub fn selected_floor(&self, video: &Video) -> u64 {
+        self.incremental_run.as_ref().map_or(0, |run| {
+            run.floor(&crate::incremental::work_key(
+                video.reply_type(), video.aid, self.include_replies,
+            ))
+        })
+    }
+    pub fn selected_archive(&self, mut video: Video) -> Video {
+        let floor = self.selected_floor(&video);
+        if floor != 0 {
+            for comment in &mut video.comments {
+                comment.replies.retain(|reply| {
+                    crate::incremental::after_full(reply.ctime.max(0) as u64, floor)
+                });
+            }
+            video.comments.retain(|comment| {
+                crate::incremental::after_full(comment.ctime.max(0) as u64, floor)
+                    || !comment.replies.is_empty()
+            });
+        }
+        video
+    }
     pub fn doc(&self) -> ArchiveDoc {
         let mut doc = ArchiveDoc::default();
         let videos = if self.mode == "all" {
             bili::rows_to_videos(&self.rows, self.include_replies, self.uid, "")
         } else {
-            self.targets.clone()
+            self.targets.iter().cloned().map(|video| self.selected_archive(video)).collect()
         };
         for v in videos {
             doc.merge_video(v);

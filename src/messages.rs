@@ -732,7 +732,7 @@ impl Task {
     }
     fn like_in_scope(&self, item: &Item, options: &Options) -> bool {
         item.ty == "likes" && (self.likes.contains_key(&item.id)
-            || (options.contains(item.timestamp) && within_overlap(item.timestamp, self.floor("likes"))))
+            || (options.contains(item.timestamp) && crate::incremental::after_full(item.timestamp, self.floor("likes"))))
     }
     fn floor(&self, category: &str) -> u64 {
         self.incremental_run.as_ref().map_or(0, |run| run.floor(&crate::incremental::message_key(category)))
@@ -1263,7 +1263,7 @@ fn collect_my_comment_batch(
 
 fn my_comment_backlog(store: &Arc<Mutex<Store>>, options: &Options, task: &Task) -> Vec<crate::my_comments::Target> {
     store.lock().unwrap().doc.items.iter()
-        .filter(|item| options.item_enabled(item) && within_overlap(item.timestamp, task.floor(&item.ty)))
+        .filter(|item| options.item_enabled(item) && crate::incremental::after_full(item.timestamp, task.floor(&item.ty)))
         .filter_map(crate::my_comments::target)
         .collect()
 }
@@ -1274,10 +1274,6 @@ fn session_seconds(timestamp: u64) -> u64 {
         1_000_000_000_000.. => timestamp / 1_000,
         _ => timestamp,
     }
-}
-
-fn within_overlap(timestamp: u64, floor: u64) -> bool {
-    timestamp == 0 || timestamp >= floor
 }
 
 fn crawl_run(
@@ -1605,7 +1601,7 @@ fn crawl_pass(
                             // trigger a read, as do conversations not yet archived.
                             let time = session_seconds(s.timestamp);
                             let floor = task.floor(session_type(&s));
-                            let unchanged = known_sessions.contains(&s.key) && !within_overlap(time, floor);
+                            let unchanged = known_sessions.contains(&s.key) && time != 0 && !crate::incremental::after_full(time, floor);
                             task.sessions.entry(s.key.clone()).or_insert(SessionTask {
                                 session: s.clone(),
                                 seq: 0,
@@ -1731,6 +1727,7 @@ fn crawl_pass(
                     let response = ctx.request(request, &url)?;
                     let d = data(&response)?;
                     let rows = array(d, "messages")?;
+                    let cutoff = task.floor(session_type(&st.session));
                     let mut items = vec![];
                     for row in rows {
                         let mut i = private_item(row, &st.session)?;
@@ -1741,7 +1738,7 @@ fn crawl_pass(
                         {
                             i.sender_name = st.session.name.clone()
                         };
-                        if options.contains(i.timestamp) {
+                        if options.contains(i.timestamp) && crate::incremental::after_full(i.timestamp, cutoff) {
                             items.push(i)
                         }
                     }
@@ -2315,7 +2312,7 @@ mod crawl_tests {
     }
 
     #[test]
-    fn incremental_notice_resumes_at_the_saved_cursor_and_stops_at_the_overlap() {
+    fn incremental_notice_resumes_and_excludes_the_full_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let store = state(temp.path());
         let path = temp.path().join("task.json");
@@ -2332,8 +2329,8 @@ mod crawl_tests {
         seed();
         let first = |url: &str| {
             assert!(url.contains("at_time=0"), "{url}");
-            Ok(json!({"code":0,"data":{"items":[{"id":30,"at_time":200},{"id":29,"at_time":100}],
-                "cursor":{"id":29,"time":100,"is_end":false}}}))
+            Ok(json!({"code":0,"data":{"items":[{"id":30,"at_time":200},{"id":29,"at_time":150}],
+                "cursor":{"id":29,"time":150,"is_end":false}}}))
         };
         crawl_at(&store, 12, options.clone(), &cancel, path.clone(), |url| {
             cancel.store(true, Ordering::SeqCst);
@@ -2342,7 +2339,7 @@ mod crawl_tests {
         assert!(path.exists());
         cancel.store(false, Ordering::SeqCst);
         let second = |url: &str| {
-            assert!(url.contains("id=29&at_time=100"), "{url}");
+            assert!(url.contains("id=29&at_time=150"), "{url}");
             Ok(json!({"code":0,"data":{"items":[{"id":28,"at_time":100},{"id":27,"at_time":99}],
                 "cursor":{"id":27,"time":99,"is_end":false}}}))
         };
@@ -2353,7 +2350,7 @@ mod crawl_tests {
         assert!(crawl_at(&store, 12, options.clone(), &cancel, path.clone(), |url| {
             if url.contains("at_time=0") { first(url) } else { second(url) }
         }, |_, _| Ok(()), |_| {}).unwrap().is_empty());
-        assert_eq!(store.lock().unwrap().doc.items.len(), 4);
+        assert_eq!(store.lock().unwrap().doc.items.len(), 2);
     }
 
     #[test]

@@ -451,7 +451,8 @@ impl Bili {
             if let Some(list) = data["top_replies"].as_array() {
                 for r in list {
                     if let Some(c) = parse_comment(r, video.owner_mid) {
-                        if !seen.contains(&c.rpid) {
+                        if (include_replies || crate::incremental::after_full(c.ctime.max(0) as u64, cutoff))
+                            && !seen.contains(&c.rpid) {
                             seen.push(c.rpid);
                             pinned_rpids.push(c.rpid);
                             video.comments.push(Comment {
@@ -464,7 +465,8 @@ impl Bili {
             }
             if data["upper"]["top"].is_object() {
                 if let Some(c) = parse_comment(&data["upper"]["top"], video.owner_mid) {
-                    if !seen.contains(&c.rpid) {
+                    if (include_replies || crate::incremental::after_full(c.ctime.max(0) as u64, cutoff))
+                        && !seen.contains(&c.rpid) {
                         seen.push(c.rpid);
                         pinned_rpids.push(c.rpid);
                         video.comments.push(Comment {
@@ -478,7 +480,8 @@ impl Bili {
             if let Some(list) = data["replies"].as_array() {
                 for r in list {
                     if let Some(c) = parse_comment(r, video.owner_mid) {
-                        if seen.contains(&c.rpid) {
+                        if seen.contains(&c.rpid)
+                            || (!include_replies && !crate::incremental::after_full(c.ctime.max(0) as u64, cutoff)) {
                             continue;
                         }
                         seen.push(c.rpid);
@@ -487,7 +490,8 @@ impl Bili {
                 }
             }
 
-            let beyond = progress.time_order.beyond(cutoff, data["replies"].as_array().into_iter()
+            // A new reply can belong to an arbitrarily old top-level comment.
+            let beyond = !include_replies && progress.time_order.beyond(cutoff, data["replies"].as_array().into_iter()
                 .flatten().map(|reply| num(&reply["ctime"])));
             let cursor = &data["cursor"];
             let is_end = cursor["is_end"].as_bool().context("评论分页缺少有效结束标记")?;
@@ -546,7 +550,8 @@ impl Bili {
                     if let Some(c) = video.comments.get_mut(idx) {
                         for r in &list {
                             if let Some(rep) = parse_reply(r, video.owner_mid) {
-                                if !c.replies.iter().any(|x| x.rpid == rep.rpid) {
+                                if crate::incremental::after_full(rep.ctime.max(0) as u64, cutoff)
+                                    && !c.replies.iter().any(|x| x.rpid == rep.rpid) {
                                     c.replies.push(rep);
                                 }
                             }
