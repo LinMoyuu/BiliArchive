@@ -1466,10 +1466,11 @@ fn crawl_pass(
                 if ty == "likes" && cursor.id.is_empty() {
                     raw.extend_from_slice(array(&d["latest"], "items")?);
                 }
+                let cutoff = task.floor(ty);
                 let mut items = vec![];
                 for v in &raw {
                     let i = feed_item(v, ty)?;
-                    if options.contains(i.timestamp) {
+                    if options.contains(i.timestamp) && crate::incremental::after_full(i.timestamp, cutoff) {
                         items.push(i)
                     }
                 }
@@ -1738,7 +1739,8 @@ fn crawl_pass(
                         {
                             i.sender_name = st.session.name.clone()
                         };
-                        if options.contains(i.timestamp) && crate::incremental::after_full(i.timestamp, cutoff) {
+                        let time = session_seconds(i.timestamp);
+                        if options.contains(time) && crate::incremental::after_full(time, cutoff) {
                             items.push(i)
                         }
                     }
