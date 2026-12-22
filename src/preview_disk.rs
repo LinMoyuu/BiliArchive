@@ -63,6 +63,14 @@ fn comment_sources(root: &Path, uid: u64, aid: Option<u64>) -> Vec<Source> {
     if root.as_os_str().is_empty() {
         return sources;
     }
+    for category in ["videos", "dynamics", "reposts", "articles", "audio"] {
+        let category = dir.join(category);
+        if let Some(aid) = aid {
+            sources.extend(source(category.join(format!("{aid}.json"))));
+        } else {
+            sources.extend(json_sources(&category));
+        }
+    }
     for author in directories(&dir) {
         if author.file_name().is_some_and(|name| name == "public") {
             sources.extend(json_sources(&author));
@@ -94,7 +102,8 @@ fn comment_file(file: &Source, uid: u64) -> Option<ArchiveDoc> {
     if parent.file_name().is_some_and(|name| name == "public") {
         return Some(doc);
     }
-    let owner_uid: u64 = parent.parent()?.file_name()?.to_str()?.parse().ok()?;
+    let author_dir = parent.parent()?.file_name()?.to_str()?;
+    let owner_uid: u64 = if author_dir == "comments" { uid } else { author_dir.parse().ok()? };
     let aid: u64 = file.path.file_stem()?.to_str()?.parse().ok()?;
     doc.videos
         .iter()

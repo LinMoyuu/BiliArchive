@@ -25,6 +25,7 @@ mod message_dates;
 mod qrlogin;
 mod secure;
 mod single_instance;
+mod sleep_inhibit;
 mod web;
 mod web_images;
 mod preview_disk;
@@ -612,6 +613,10 @@ fn default_export_name() -> String {
 /// 读取现有分类归档所用的根目录。
 fn export_dir_of(cfg: &Cfg) -> String {
     if let Some(active)=library::active(){return active.root.to_string_lossy().into_owned();}
+    configured_export_dir_of(cfg)
+}
+
+fn configured_export_dir_of(cfg: &Cfg) -> String {
     if !cfg.export_dir.trim().is_empty() {
         return cfg.export_dir.trim().to_string();
     }
@@ -849,6 +854,18 @@ fn reload_comments(shared: &Shared) {
 
 fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
     while let Ok(cmd) = rx.recv() {
+        let _awake = if matches!(&cmd, Cmd::EnsureMessageView { .. }) {
+            None
+        } else {
+            match sleep_inhibit::TaskSleepGuard::acquire() {
+                Ok(guard) => Some(guard),
+                Err(message) => {
+                    push_log(&shared, &ui, message);
+                    None
+                }
+            }
+        };
+        // Archive cleanup must finish before releasing the sleep request.
         let _release = ReleaseArchives(&shared);
         let cmd=match cmd {Cmd::Offline(action)=>{offline::run(action,&shared,&ui);continue;},other=>other};
         if let Cmd::EnsureMessageView{uid}=&cmd {

@@ -11,6 +11,8 @@ use std::{
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
     pub library_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_location: Option<PathBuf>,
     pub uid: u64,
     pub name: String,
     #[serde(default)]
@@ -220,7 +222,10 @@ fn combine_comments(root: &Path, uid: u64, documents: Vec<ArchiveDoc>) -> Archiv
     doc
 }
 fn activate(account: &Account, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Result<()> {
-    let root = local_root(&account.library_id)?;
+    let root = match &account.archive_location {
+        Some(root) => root.clone(),
+        None => local_root(&account.library_id)?,
+    };
     let manifest = library::ensure(&root)?;
     anyhow::ensure!(
         manifest.library_id == account.library_id,
@@ -410,6 +415,7 @@ fn profile(env: &archive::Envelope, id: &str) -> Account {
         .to_owned();
     Account {
         library_id: id.into(),
+        archive_location: None,
         uid,
         name,
         avatar,
@@ -470,9 +476,11 @@ fn validate_state(name: &str, value: &Value, uid: u64, library_id: &str) -> Resu
 fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Result<()> {
     let started = std::time::Instant::now();
     anyhow::ensure!(!paths.is_empty(), "未选择导入资料");
-    let base = checkpoint::data_dir()?.join("libraries");
-    std::fs::create_dir_all(&base)?;
-    let stage = tempfile::tempdir_in(&base)?;
+    let destination = PathBuf::from(configured_export_dir_of(&shared.cfg.lock().unwrap()));
+    let destination_archive = archive::root(&destination);
+    let base = destination_archive.parent().context("归档目录无效")?;
+    std::fs::create_dir_all(base)?;
+    let stage = tempfile::tempdir_in(base)?;
     let mut candidates = vec![];
     let mut state_source = None;
     let mut manifest = None;
@@ -553,22 +561,19 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
     }
     let target = stage.path().join("library");
     std::fs::create_dir_all(&target)?;
-    let manifest = match manifest {
-        Some(m) => m,
-        None => library::ensure(&target)?,
+    let source_id = manifest.as_ref().map(|m| m.library_id.clone());
+    let new_library = !destination_archive.exists();
+    let manifest = if destination_archive.join(".library.json").exists() {
+        library::ensure(&destination)?
+    } else {
+        match manifest { Some(m) => m, None => library::ensure(&target)? }
     };
-    let destination = local_root(&manifest.library_id)?;
-    let new_library = !destination.exists();
     if !new_library {
-        anyhow::ensure!(
-            library::ensure(&destination)?.library_id == manifest.library_id,
-            "本地资料库身份不匹配，未覆盖"
-        );
-        for file in safe_files(&destination)? {
-            let rel = file.strip_prefix(&destination)?;
-            let out = target.join(rel);
+        for file in safe_files(&destination_archive)? {
+            let rel = file.strip_prefix(&destination_archive)?;
+            let out = archive::root(&target).join(rel);
             std::fs::create_dir_all(out.parent().unwrap())?;
-            let immutable_resource = rel.starts_with(Path::new("archive-v1").join("resources"))
+            let immutable_resource = rel.starts_with("resources")
                 && rel.file_name().is_some_and(|name| name != "index.json");
             if !immutable_resource || std::fs::hard_link(&file, &out).is_err() {
                 std::fs::copy(file, out)?;
@@ -670,7 +675,8 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
             let normalized =
                 resource_copies.copy(&mut env, &source, &archive_target, staged_source)?;
             let direct = new_library && staged_source && !normalized;
-            let account = profile(&env, &manifest.library_id);
+            let mut account = profile(&env, &manifest.library_id);
+            account.archive_location = Some(destination.clone());
             let uid = account.uid;
             accounts
                 .entry(uid)
@@ -855,7 +861,7 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
     }
     let mut incoming = vec![];
     let mut conflicts = 0;
-    if let Some(source) = state_source {
+    if let Some(source) = state_source.filter(|_| source_id.as_deref() == Some(manifest.library_id.as_str())) {
         for group in ["checkpoints", "ng"] {
             for file in safe_files(&source.join(group))? {
                 let rel = file
@@ -898,6 +904,7 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
     let mut c = catalog()?;
     for account in accounts.values() {
         if let Some(old) = c.accounts.iter_mut().find(|a| a.key() == account.key()) {
+            old.archive_location = account.archive_location.clone();
             if old.name.starts_with("用户 ") {
                 old.name = account.name.clone();
             }
@@ -917,13 +924,13 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
     c.active = Some(first.key());
     set_foot(ui, "导入资料包：正在保存资料库…".into());
     let backup = stage.path().join("previous");
-    if destination.exists() {
-        std::fs::rename(&destination, &backup)?;
+    if destination_archive.exists() {
+        std::fs::rename(&destination_archive, &backup)?;
     }
     let mut installed_directory = false;
     let mut installed_state = Vec::new();
     let committed = (|| -> Result<()> {
-        std::fs::rename(&target, &destination)?;
+        std::fs::rename(&archive_target, &destination_archive)?;
         installed_directory = true;
         for (source, dest) in incoming {
             let parent = dest.parent().context("状态文件缺少目录")?;
@@ -951,10 +958,10 @@ fn import(paths: Vec<PathBuf>, shared: &Arc<Shared>, ui: &Weak<AppWindow>) -> Re
         }
         let restore = (|| -> Result<()> {
             if installed_directory {
-                std::fs::rename(&destination, &target)?;
+                std::fs::rename(&destination_archive, &archive_target)?;
             }
             if backup.exists() {
-                std::fs::rename(&backup, &destination)?;
+                std::fs::rename(&backup, &destination_archive)?;
             }
             Ok(())
         })();
@@ -1040,6 +1047,17 @@ fn account_bundle_files(account_root: &Path) -> Result<Vec<PathBuf>> {
     })
 }
 
+/// Older archives repeat the collecting UID as the author directory.
+fn bundle_relative(relative: &Path, scope: &str) -> PathBuf {
+    let legacy = Path::new(scope).join("comments").join(scope);
+    if scope != "public" {
+        if let Ok(rest) = relative.strip_prefix(legacy) {
+            return Path::new(scope).join("comments").join(rest);
+        }
+    }
+    relative.to_path_buf()
+}
+
 fn export_bundle(dest: &Path, shared: &Arc<Shared>) -> Result<()> {
     let uid = shared.account_uid.load(Ordering::SeqCst);
     let root = PathBuf::from(export_dir_of(&shared.cfg.lock().unwrap()));
@@ -1100,10 +1118,13 @@ fn export_bundle(dest: &Path, shared: &Arc<Shared>) -> Result<()> {
             }
             archives += 1;
         }
-        let relative = file
-            .strip_prefix(&archive_root)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = file.strip_prefix(&archive_root)?;
+        let canonical = bundle_relative(relative, &scope);
+        // A canonical file already includes the legacy version loaded on first write.
+        if relative != canonical && archive_root.join(&canonical).is_file() {
+            continue;
+        }
+        let relative = canonical.to_string_lossy().replace('\\', "/");
         files.push((format!("archive-v1/{relative}"), file));
     }
     anyhow::ensure!(archives > 0, "当前账号没有可导出的归档");
@@ -1265,9 +1286,18 @@ mod tests {
         assert!(!p.name.is_empty());
     }
     #[test]
+    fn bundle_removes_only_the_repeated_account_folder() {
+        let old = Path::new("12/comments/12/videos/1.json");
+        assert_eq!(bundle_relative(old, "12"), Path::new("12/comments/videos/1.json"));
+        for path in ["12/comments/34/videos/1.json", "12/messages/private/user_34.json"] {
+            assert_eq!(bundle_relative(Path::new(path), "12"), Path::new(path));
+        }
+    }
+    #[test]
     fn catalog_roundtrip_preserves_selection_for_restart() {
         let a = Account {
             library_id: "a".repeat(32),
+            archive_location: Some(PathBuf::from("exports")),
             uid: 12,
             name: "offline user".into(),
             avatar: String::new(),
@@ -1288,7 +1318,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let likes = root.join("messages/likes.json");
-        let comments = root.join("comments/12/videos/1.json");
+        let comments = root.join("comments/videos/1.json");
         let report = root.join("reports/run.json");
         let stamp = root.join(crate::collection_time::FILE_NAME);
         for path in [&likes, &comments, &report, &stamp] {

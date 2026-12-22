@@ -68,15 +68,15 @@ pub fn item_path_for(root: &Path, video: &Video, account: u64) -> Result<std::pa
     if video.owner_mid == 0 || video.aid == 0 {
         return Err(anyhow!("缺少作者 UID 或稿件 ID，无法确定归档路径"));
     }
-    Ok(crate::archive::root(root)
+    let base = crate::archive::root(root)
         .join(if account == 0 {
             "public".into()
         } else {
             account.to_string()
         })
-        .join("comments")
-        .join(video.owner_mid.to_string())
-        .join(category(video))
+        .join("comments");
+    let author = if video.owner_mid == account { base } else { base.join(video.owner_mid.to_string()) };
+    Ok(author.join(category(video))
         .join(format!("{}.json", video.aid)))
 }
 
@@ -104,8 +104,13 @@ pub fn export_item_for(root: &Path, video: &Video, account: u64) -> Result<std::
 
 fn save_item_for(root: &Path, video: &Video, account: u64, collected: bool) -> Result<std::path::PathBuf> {
     let path = item_path_for(root, video, account)?;
-    let mut doc = if path.exists() {
-        let old = load_doc(&path)?;
+    let previous = if !path.exists() && video.owner_mid == account {
+        path.parent().and_then(Path::parent).map(|base| {
+            base.join(account.to_string()).join(category(video)).join(format!("{}.json", video.aid))
+        }).filter(|file| file.exists()).unwrap_or_else(|| path.clone())
+    } else { path.clone() };
+    let mut doc = if previous.exists() {
+        let old = load_doc(&previous)?;
         let expected = if account == 0 {
             serde_json::Value::Null
         } else {
@@ -165,7 +170,7 @@ mod item_export_tests {
         assert_eq!(
             path,
             root.path()
-                .join("archive-v1/123/comments/123/videos/42.json")
+                .join("archive-v1/123/comments/videos/42.json")
         );
         video.title = "after".into();
         video.comments.push(Comment {
@@ -186,7 +191,7 @@ mod item_export_tests {
             assert_eq!(
                 item_path_for(root.path(), &video, 123).unwrap(),
                 root.path()
-                    .join(format!("archive-v1/123/comments/123/{name}/42.json"))
+                    .join(format!("archive-v1/123/comments/{name}/42.json"))
             );
         }
         video.owner_mid = 0;
@@ -253,17 +258,14 @@ pub fn load_user_exports_with_workers(root: &Path, uid: u64, workers: usize) -> 
         })
         .collect();
     authors.sort_by_key(|author| author.file_name());
-    for author in authors {
-        let author_uid = author
-            .file_name()
-            .to_string_lossy()
-            .parse::<u64>()
-            .unwrap_or(0);
-        if author_uid == 0 {
-            continue;
-        }
+    let mut locations: Vec<_> = authors.into_iter().filter_map(|author| {
+        let owner = author.file_name().to_str()?.parse::<u64>().ok()?;
+        (owner != 0).then(|| (owner, author.path()))
+    }).collect();
+    locations.push((uid, base));
+    for (author_uid, author) in locations {
         for category_name in ["videos", "dynamics", "reposts", "articles", "audio"] {
-            let Ok(entries) = std::fs::read_dir(author.path().join(category_name)) else {
+            let Ok(entries) = std::fs::read_dir(author.join(category_name)) else {
                 continue;
             };
             let mut paths: Vec<_> = entries
@@ -384,11 +386,11 @@ mod user_import_tests {
         assert_eq!(merged.videos.len(), 5);
         let bad = root
             .path()
-            .join("archive-v1/123/comments/123/videos/bad.json");
+            .join("archive-v1/123/comments/videos/bad.json");
         std::fs::write(&bad, b"broken").unwrap();
         let mismatch = root
             .path()
-            .join("archive-v1/123/comments/123/videos/other.json");
+            .join("archive-v1/123/comments/videos/other.json");
         let mut doc = ArchiveDoc::default();
         doc.merge_video(Video {
             aid: 100,

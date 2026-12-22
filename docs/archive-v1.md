@@ -101,7 +101,7 @@ archive-v1/
 
 ```text
 archive-v1/.library.json
-archive-v1/<uid>/comments/...
+archive-v1/<uid>/comments/<category>/<work-id>.json
 archive-v1/<uid>/messages/...
 archive-v1/<uid>/reports/...
 archive-v1/resources/<uid>/...
@@ -118,3 +118,5 @@ ZIP 内路径相对资料包根目录；本机导入时，状态写入用户数�
 「自动增量」按资料库、账号和范围记录最近一次成功全量采集的完成时间。增量只归档时间严格晚于该时间的记录；再次增量不会改变这个边界，已有记录按 ID 合并。没有有效全量基线的范围会先跑全量，旧版基线不沿用。
 
 全量采集可用于复查更早的内容。手动限制日期或页码的任务不会建立基线；暂停、失败或尚有分页异常时也不会更新基线。增量基线保存在本机配置目录的 `incremental/<library_id>/<uid>.json`。
+
+导入资料包会把同一 UID 的归档合并到设置中的导出目录。不同资料库的数据可以合并，但采集断点和 NG 只在资料库 ID 相同的情况下导入。
