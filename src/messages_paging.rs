@@ -414,6 +414,19 @@ impl Paging {
             })
             .count()
     }
+    pub fn blocks_baseline(&self, category: &str) -> bool {
+        self.registry.jobs.values().any(|job| {
+            matches!(job.status.as_str(), "pending" | "retrying" | "ng")
+                && match &job.position {
+                    Position::Feed(feed, _) => feed == category,
+                    Position::List(3, _) => category == "groups",
+                    Position::List(_, _) => category == "private",
+                    Position::Session(_, state) => session_type(&state.session) == category,
+                    Position::Like(..) => false,
+                }
+        })
+    }
+
     pub fn unresolved(&self) -> usize {
         self.registry
             .jobs
@@ -539,6 +552,22 @@ mod tests {
         let (_, j) = paging.next().unwrap().unwrap();
         paging.begin(j.position, &j.options).unwrap();
         paging.failed("blocked".into(), Value::Null).unwrap();
+    }
+    #[test]
+    fn existing_ng_is_skipped_and_only_blocks_its_own_primary_feed_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("12.json");
+        let opts = options();
+        let mut paging = Paging::open(&path, 12, "root", false).unwrap();
+        let like = Position::Like("10".into(), likes::LikeCursor::default());
+        mark_ng(&mut paging, like.clone(), &opts);
+        assert_eq!(paging.unresolved(), 1);
+        assert!(!paging.blocks_baseline("likes"));
+        assert!(!paging.begin(like, &opts).unwrap().0);
+        mark_ng(&mut paging, position("20"), &opts);
+        assert!(paging.blocks_baseline("replies"));
+        assert!(!paging.blocks_baseline("mentions"));
+        assert!(paging.next().unwrap().is_none());
     }
     #[test]
     fn ng_only_checkpoint_is_not_resumable_but_mixed_and_pending_work_are() {

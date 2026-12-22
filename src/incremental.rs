@@ -180,13 +180,36 @@ impl Run {
         self.commit_to(&baseline_path(root, uid)?, now())
     }
 
+    pub fn commit_matching(
+        &self,
+        root: &Path,
+        uid: u64,
+        complete: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.commit_matching_to(&baseline_path(root, uid)?, now(), complete)
+    }
+
     fn commit_to(&self, path: &Path, completed_at: u64) -> Result<()> {
-        if self.version != BASELINE_VERSION || self.floors.values().all(|floor| *floor != 0) {
+        self.commit_matching_to(path, completed_at, |_| true)
+    }
+
+    fn commit_matching_to(
+        &self,
+        path: &Path,
+        completed_at: u64,
+        complete: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let mut keys = self
+            .floors
+            .iter()
+            .filter(|(key, floor)| **floor == 0 && complete(key))
+            .peekable();
+        if self.version != BASELINE_VERSION || keys.peek().is_none() {
             return Ok(());
         }
         let _guard = BASELINE_WRITE.lock().unwrap();
         let mut baseline = read(path)?;
-        for (key, _) in self.floors.iter().filter(|(_, floor)| **floor == 0) {
+        for (key, _) in keys {
             let covered = baseline.covered_through.entry(key.clone()).or_default();
             *covered = (*covered).max(completed_at);
         }

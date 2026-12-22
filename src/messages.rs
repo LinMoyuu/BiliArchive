@@ -1393,9 +1393,24 @@ fn crawl_run(
     )?;
     errors.extend(report.errors);
     checkpoint_store(store, &task, "all")?;
-    if ctx.live && errors.is_empty() && !cancel.load(Ordering::SeqCst) {
+    if ctx.live && !cancel.load(Ordering::SeqCst) {
         if let Some(run) = &task.incremental_run {
-            run.commit(&crate::archive::storage_root(&root), uid).context(PersistFailure)?;
+            let paging = ctx.paging.as_ref().unwrap();
+            run.commit_matching(&crate::archive::storage_root(&root), uid, |key| {
+                let Some(category) = key.strip_prefix("messages:") else { return false };
+                if paging.blocks_baseline(category) {
+                    return false;
+                }
+                match category {
+                    "private" | "groups" => {
+                        let lists: &[u32] = if category == "groups" { &[3] } else { &[1, 2, 5, 6] };
+                        lists.iter().all(|id| task.lists.get(id).is_some_and(|cursor| cursor.done))
+                            && task.sessions.values().filter(|entry| session_type(&entry.session) == category)
+                                .all(|entry| entry.done)
+                    }
+                    _ => task.feeds.get(category).is_some_and(|cursor| cursor.done),
+                }
+            }).context(PersistFailure)?;
         }
     }
     if !ctx.live && !cancel.load(Ordering::SeqCst) && errors.is_empty() && task.path.exists() {
