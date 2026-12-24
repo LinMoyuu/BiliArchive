@@ -34,8 +34,12 @@ fn default_data_dir(base: &Path) -> PathBuf {
 }
 
 pub fn root_dir() -> Result<PathBuf> {
-    let root=crate::library::state_dir("checkpoints")?;
-    crate::library::migrate_comment_tasks(&root)?;
+    root_dir_for_library(&crate::library::current_id()?)
+}
+
+fn root_dir_for_library(id: &str) -> Result<PathBuf> {
+    let root = data_dir()?.join("checkpoints").join(id);
+    crate::library::migrate_comment_tasks(&root, id)?;
     Ok(root)
 }
 
@@ -70,6 +74,8 @@ pub struct Task {
     pub done: Vec<String>,
     #[serde(default)]
     pub incremental_run: Option<crate::incremental::Run>,
+    #[serde(skip)]
+    checkpoint_path: Option<PathBuf>,
 }
 
 pub fn key(v: &Video) -> String {
@@ -105,6 +111,7 @@ impl Task {
             cursors: BTreeMap::new(),
             done: vec![],
             incremental_run: None,
+            checkpoint_path: None,
         }
     }
     pub fn id(&self) -> String {
@@ -130,7 +137,10 @@ impl Task {
             .join(format!("{}.json", self.id()))
     }
     pub fn path(&self) -> Result<PathBuf> {
-        Ok(self.path_in(&root_dir()?))
+        match &self.checkpoint_path {
+            Some(path) => Ok(path.clone()),
+            None => Ok(self.path_in(&root_dir()?)),
+        }
     }
     pub fn save_to(&self, path: &Path) -> Result<()> {
         secure::write_config(path, &serde_json::to_value(self)?)
@@ -143,15 +153,18 @@ impl Task {
         if value["version"].as_u64() != Some(3) {
             bail!("旧断点与新版归档不兼容，原文件已保留；请重新开始采集");
         }
-        let task: Self = serde_json::from_value(value)?;
+        let mut task: Self = serde_json::from_value(value)?;
         collection::validate(&task.ranges, false)?;
         if task.version != 3 || task.uid == 0 || task.page_size != collection::PAGE_SIZE {
             bail!("不支持的采集进度");
         }
+        task.checkpoint_path = Some(path.to_owned());
         Ok(task)
     }
     pub fn resume(mut self, archive_root: &Path, auto: bool) -> Result<Self> {
-        let path = self.path()?;
+        let id = crate::library::id_for_archive(archive_root)?;
+        let path = self.path_in(&root_dir_for_library(&id)?);
+        self.checkpoint_path = Some(path.clone());
         if path.exists() {
             let old = Self::load(&path)?;
             if old.id() != self.id() {

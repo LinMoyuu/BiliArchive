@@ -94,6 +94,7 @@ pub fn sort_groups(groups: &mut [Group<'_>], sort: &str) -> Result<()> {
     });
     Ok(())
 }
+#[cfg(test)]
 pub fn query<'a>(
     doc: &'a Doc,
     ty: &str,
@@ -101,12 +102,23 @@ pub fn query<'a>(
     q: &str,
     ascending: bool,
 ) -> Result<Vec<Group<'a>>> {
+    query_filtered(doc, ty, mode, q, ascending, |_| true)
+}
+
+pub fn query_filtered<'a>(
+    doc: &'a Doc,
+    ty: &str,
+    mode: &str,
+    q: &str,
+    ascending: bool,
+    in_range: impl Fn(u64) -> bool,
+) -> Result<Vec<Group<'a>>> {
     if !matches!(ty, "replies" | "mentions") || !matches!(mode, "user" | "video") {
         bail!("unsupported message grouping");
     }
     let subjects = crate::message_subjects::index(doc);
     let mut groups: BTreeMap<String, Group<'a>> = BTreeMap::new();
-    for (index, item) in doc.query(ty, "", q, ascending).into_iter().enumerate() {
+    for (index, item) in doc.query(ty, "", q, ascending).into_iter().filter(|item| in_range(item.timestamp)).enumerate() {
         let descriptor = if mode == "user" {
             positive(&item.sender_uid).map(|uid| {
                 (

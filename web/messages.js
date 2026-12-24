@@ -10,6 +10,18 @@ const history={replaceState(state,title,url){ctx.replaceHash(url);}};
 const $=id=>document.getElementById(id);
 const loading=(node,mode,label,valid)=>globalThis.archiveLoading?.begin(node,mode,label,valid);
 const state={type:'replies',session:'',q:'',order:'new',offset:0,limit:50,total:0,uid:'',request:0};
+let interactionRange={};
+function dateBoundary(value, nextDay=false){
+ if(!value)return undefined;
+ const [year,month,day]=value.split('-').map(Number);
+ const date=new Date(0);
+ date.setFullYear(year,month-1,day+Number(nextDay));
+ date.setHours(0,0,0,0);
+ return date.getTime()/1000;
+}
+function addInteractionRange(params){
+ for(const [name,value] of Object.entries(interactionRange))if(value!==undefined)params.set(name,String(value));
+}
 const sessionNames=new Map();let privateSelection='',privateSessionTop=0;
 const groupingModes={replies:'flat',mentions:'flat',my_comments:'flat'};
 const groupSorts={replies:'time',mentions:'time'};
@@ -658,7 +670,8 @@ async function loadChatEarlier(automatic=false){
  const finish=loading(cache.initialized?$('chat-progress'):$('chat-messages'),cache.initialized?'inline':'skeleton','正在读取私信',current);
  try{
   const params=new URLSearchParams({type:requestType(),include_groups:'0',session:state.session,q:state.q,order:'new',offset:String(offset),limit:'50'});
-  const data=await pageRequest('/api/messages/items?'+params,current,automatic);if(!data||!current())return;
+  addInteractionRange(params);
+ const data=await pageRequest('/api/messages/items?'+params,current,automatic);if(!data||!current())return;
   if(data.account_uid!==uid){await summary();return;}
   const rows=data.items||[],scroll=chatScroll(),top=scroll.scrollTop;
   const nearBottom=scroll.scrollHeight-top-scroll.clientHeight<=24;
@@ -785,6 +798,7 @@ async function loadMessageGroup(detail,automatic=false){
  const finish=loading(cache.loaded?cache.progress:cache.content,cache.loaded?'inline':'skeleton','正在读取分组消息',()=>current()&&detail.open);
  try{
   const params=new URLSearchParams({type,group_by:mode,group_key:key,q:state.q,order:detail.dataset.order||listOrder(),offset:String(offset),limit:'50'});
+  addInteractionRange(params);
   const d=await pageRequest('/api/messages/items?'+params,()=>current()&&detail.open,automatic);if(!d||!current())return;
   if(d.account_uid!==uid){await summary();return;}
   const rows=d.items||[],fresh=[];
@@ -921,6 +935,7 @@ async function loadMore(automatic=false,reuseFirstPage=false){
  try{
   const params=new URLSearchParams({type:requestType(),include_groups:state.type==='private'&&(!state.session||privateSearch())?'1':'0',session:privateSearch()?'':state.session,q:state.q,order:listOrder(),offset:String(batch.next),limit:String(state.limit)});
   if(mode!=='flat'){params.set('group_by',mode);params.set('sort',ranking());}
+  addInteractionRange(params);
   const url=(mode==='flat'?'/api/messages/items?':'/api/messages/groups?')+params;
   const saved=first&&reuseFirstPage&&state.type!=='my_comments'?firstPages.get(url):null;
   const cached=saved&&saved.expires>Date.now()?saved.data:null;
@@ -1061,6 +1076,24 @@ $('order').onchange=()=>{
  state.offset=0;return load();
 };
 $('more').onclick=()=>loadMore();
+const dateRangeForm=$('date-range');
+if(dateRangeForm){
+ const from=$('date-from'),to=$('date-to');
+ const validate=()=>to.setCustomValidity(from.value&&to.value&&from.value>to.value?'结束日期不能早于开始日期':'');
+ const apply=range=>{
+  interactionRange=range;
+  if(timer!==undefined){clearTimeout(timer);timer=undefined;state.q=$('q').value;}
+  firstPages.clear();resetChats();return load();
+ };
+ from.oninput=to.oninput=validate;
+ dateRangeForm.onsubmit=event=>{
+  event.preventDefault();
+  validate();
+  if(!dateRangeForm.reportValidity())return;
+  return apply({from:dateBoundary(from.value),before:dateBoundary(to.value,true)});
+ };
+ $('date-clear').onclick=()=>{from.value=to.value='';validate();return apply({});};
+}
 function refresh(){resetSubjects();if(state.type==='private')privateSessionTop=$('session-pane').scrollTop;resetProfiles(true);if(!privateChat())resetChats();closeLikeView(false);++state.request;invalidateGroups();if(typeof window!=='undefined')window.refreshAccount?.();return summary(undefined,{retain:true});}
 $('refresh').onclick=refresh;const ready=summary(undefined,{eager:true});
 

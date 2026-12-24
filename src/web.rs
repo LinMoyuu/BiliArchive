@@ -293,6 +293,23 @@ fn handle(
         }
     }
     if path.starts_with("/api/messages/") {
+        let parse_bound = |name| param(name).map(|s| s.parse::<i64>()).transpose();
+        let (Ok(from), Ok(before)) = (parse_bound("from"), parse_bound("before")) else {
+            respond_private(&mut stream, "400 Bad Request", "text/plain", b"invalid date range", method == "HEAD");
+            return;
+        };
+        if matches!((from, before), (Some(start), Some(end)) if start >= end) {
+            respond_private(&mut stream, "400 Bad Request", "text/plain", b"invalid date range", method == "HEAD");
+            return;
+        }
+        let in_range = |timestamp: u64| {
+            if from.is_none() && before.is_none() {
+                return true;
+            }
+            let seconds = if timestamp >= 1_000_000_000_000 { timestamp / 1000 } else { timestamp };
+            let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+            seconds != 0 && from.is_none_or(|start| seconds >= start) && before.is_none_or(|end| seconds < end)
+        };
         if path == "/api/messages/summary" && param("identity").as_deref() == Some("1") {
             if let Some(view) = &view {
                 let uid = (view.scope.uid != 0).then(|| view.scope.uid.to_string()).unwrap_or_default();
@@ -312,7 +329,7 @@ fn handle(
                 let query = param("q").unwrap_or_default();
                 let ascending = param("order").as_deref() == Some("old");
                 let include_groups = ty == "private" && param("include_groups").as_deref() == Some("1");
-                Some(view.private_page(&ty, &session, &query, ascending, offset, limit, include_groups))
+                Some(view.private_page(&ty, &session, &query, ascending, offset, limit, include_groups, in_range))
             } else {
                 None
             };
@@ -482,7 +499,8 @@ fn handle(
             let limit = param("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
             let query = param("q").unwrap_or_default();
             let likes = own_likes.as_ref().map(|store| store.lock().unwrap());
-            let items = state.doc.items.iter().chain(likes.iter().flat_map(|store| store.doc.items.iter()));
+            let items = state.doc.items.iter().chain(likes.iter().flat_map(|store| store.doc.items.iter()))
+                .filter(|item| in_range(item.timestamp));
             let account_uid = &state.doc.account_uid;
             let body = if is_group_list {
                 let (total, total_items, groups) = crate::my_comments::subject_page(items, &query, order, offset, limit, my_comment_detail);
@@ -503,7 +521,7 @@ fn handle(
             let offset=param("offset").and_then(|s|s.parse::<usize>().ok()).unwrap_or(0);
             let limit=param("limit").and_then(|s|s.parse::<usize>().ok()).unwrap_or(50).clamp(1,200);
             let sort=param("sort").unwrap_or_else(||"time".into());
-            match crate::message_groups::query(&state.doc,&ty,&mode,&query,ascending).and_then(|mut groups|{crate::message_groups::sort_groups(&mut groups,&sort)?;Ok(groups)}) {
+            match crate::message_groups::query_filtered(&state.doc,&ty,&mode,&query,ascending,in_range).and_then(|mut groups|{crate::message_groups::sort_groups(&mut groups,&sort)?;Ok(groups)}) {
                 Ok(groups)=>{
                     let page = groups.iter().skip(offset).take(limit).map(|group| {
                         let mut row = group.summary();
@@ -549,7 +567,7 @@ fn handle(
             if param("group_by").is_some() || param("group_key").is_some() {
                 let mode=param("group_by").unwrap_or_default();let key=param("group_key").unwrap_or_default();
                 if key.is_empty(){respond_private(&mut stream,"400 Bad Request","text/plain",b"missing group key",method=="HEAD");return;}
-                match crate::message_groups::query(&state.doc,&ty,&mode,&q,param("order").is_some_and(|v|v=="old")) {
+                match crate::message_groups::query_filtered(&state.doc,&ty,&mode,&q,param("order").is_some_and(|v|v=="old"),in_range) {
                     Ok(groups)=>{
                         let items=groups.into_iter().find(|g|g.key==key).map(|g|g.items).unwrap_or_default();
                         let body=json!({"account_uid":state.doc.account_uid,"total":items.len(),"items":items.into_iter().skip(offset).take(limit).map(|i| with_my_comment(crate::message_subjects::summary(i), i)).collect::<Vec<_>>()}).to_string();
@@ -565,6 +583,7 @@ fn handle(
                 if include_groups { "all" } else { &ty }, &session, &q,
                 param("order").as_deref().unwrap_or("new"),
             ).into_iter().filter(|item| !include_groups || ["private", "groups"].contains(&messages::item_type(item)))
+                .filter(|item| in_range(item.timestamp))
                 .filter(|item| my_comment.as_ref().is_none_or(|id| item.my_comment_rpid == *id
                     && seen_replies.insert(if item.reply_rpid.is_empty() { item.id.as_str() } else { item.reply_rpid.as_str() })))
                 .collect();
@@ -1166,6 +1185,12 @@ mod message_api_tests {
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.contains("18446744073709551614"));
         assert!(!response.contains("Access-Control-Allow-Origin"));
+        let in_range = request(port, "/api/messages/items?type=replies&from=1&before=2", "", "GET");
+        assert!(in_range.contains("18446744073709551614"));
+        let before_end = request(port, "/api/messages/items?type=replies&before=1", "", "GET");
+        assert!(before_end.contains("\"total\":0"));
+        let invalid = request(port, "/api/messages/items?type=replies&from=2&before=1", "", "GET");
+        assert!(invalid.starts_with("HTTP/1.1 400"));
         let listing = request(
             port,
             "/api/messages/items?type=likes&q=detail%20user",

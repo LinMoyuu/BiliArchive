@@ -333,6 +333,7 @@ fn make_client(shared: &Arc<Shared>) -> Result<bili::Bili> {
 // ---------------- 后台命令 ----------------
 enum Cmd {
     ArchiveModeChanged,
+    ArchiveLocationChanged,
     Offline(offline::Action),
     EnsureMessageView {uid:u64},
     Messages(messages_ui::Action),
@@ -883,6 +884,26 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Shared>, ui: Weak<AppWindow>) {
             if on_demand || compact { reload_comments(&shared); }
         }
         match cmd {
+            Cmd::ArchiveLocationChanged => {
+                let (uid, cookie) = (
+                    shared.account_uid.load(Ordering::SeqCst),
+                    shared.cfg.lock().unwrap().sessdata.clone(),
+                );
+                // Drop the previous library's UI state without removing its checkpoint file.
+                *shared.checkpoint.lock().unwrap() = None;
+                shared.rows.lock().unwrap().clear();
+                *shared.doc.lock().unwrap() = ArchiveDoc::default();
+                *shared.messages.lock().unwrap() = messages::Store::default();
+                refresh_resume(&shared, &ui);
+                refresh_rows(&shared, &ui);
+                refresh_stats(&shared, &ui);
+                if uid != 0 {
+                    load_startup_archives(&shared, &ui, uid, &cookie);
+                    if on_demand { messages_ui::load_overview(&shared, &ui, uid); }
+                } else {
+                    messages_ui::refresh(&shared, &ui);
+                }
+            }
             Cmd::ArchiveModeChanged => {
                 if !on_demand {
                     let _reading = LocalReadGuard::begin(&shared, &ui);
@@ -2596,14 +2617,25 @@ fn main() -> Result<(), slint::PlatformError> {
             next.interval_max_ms = high;
             if !shared.offline.load(Ordering::SeqCst){next.export_dir = dir.clone();}
             if let Some(w)=weak.upgrade(){next.resource_policy=archive::ResourcePolicy{avatars:w.get_resource_avatars(),covers:w.get_resource_covers(),content_images:w.get_resource_content_images()};}
+            let changed_root = configured_export_dir_of(&next) != configured_export_dir_of(&cfg);
+            if changed_root && (shared.busy.load(Ordering::SeqCst)
+                || shared.loading_local.load(Ordering::SeqCst)
+                || shared.active_task.load(Ordering::SeqCst) != 0)
+            {
+                port_alert(&weak, "请等待当前任务结束后再更换导出目录".into());
+                return;
+            }
             match next.save() {
                 Ok(()) => {
-                    let changed_root=!shared.offline.load(Ordering::SeqCst)&&dir!=export_dir_of(&cfg);
                     let changed_mode = cfg.archive_precache != next.archive_precache;
                     *cfg = next;
                     drop(cfg);
-                    if changed_mode { let _ = settings_tx.send(Cmd::ArchiveModeChanged); }
-                    if changed_root {if let Err(e)=offline::forget_active(){push_log(&shared,&weak,e.to_string());}}
+                    if changed_root {
+                        if let Err(e) = offline::forget_active() { push_log(&shared, &weak, e.to_string()); }
+                        let _ = settings_tx.send(Cmd::ArchiveLocationChanged);
+                    } else if changed_mode {
+                        let _ = settings_tx.send(Cmd::ArchiveModeChanged);
+                    }
                     log_foot(&shared, &weak, "设置已保存");
                 }
                 Err(e) => {

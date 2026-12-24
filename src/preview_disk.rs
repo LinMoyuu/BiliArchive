@@ -588,6 +588,7 @@ impl View {
         offset: usize,
         limit: usize,
         include_groups: bool,
+        in_range: impl Fn(u64) -> bool,
     ) -> Value {
         let mut page = Vec::new();
         let mut total = 0usize;
@@ -600,13 +601,15 @@ impl View {
                 ascending,
             );
             let known = crate::message_profiles::local_profiles(&doc);
-            total += items.len();
-            page.extend(items.into_iter().take(keep).map(|item| {
+            let mut matching = items.into_iter().filter(|item| in_range(item.timestamp));
+            page.extend(matching.by_ref().take(keep).map(|item| {
+                total += 1;
                 (
                     item.timestamp,
                     crate::message_profiles::item_summary(item, &known),
                 )
             }));
+            total += matching.count();
             page.sort_by(|(a, _), (b, _)| match (*a, *b) {
                 (0, 0) => std::cmp::Ordering::Equal,
                 (0, _) => std::cmp::Ordering::Greater,

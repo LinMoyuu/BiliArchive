@@ -111,11 +111,6 @@ pub fn current_id() -> Result<String> {
         Ok(ensure(&configured_export_root())?.library_id)
     }
 }
-pub fn state_dir(name: &str) -> Result<PathBuf> {
-    Ok(crate::checkpoint::data_dir()?
-        .join(name)
-        .join(current_id()?))
-}
 pub fn state_matches(value: &Value, uid: u64, root: &Path) -> Result<bool> {
     if value["uid"].as_u64() != Some(uid) {
         return Ok(false);
@@ -202,14 +197,13 @@ pub fn migrate_message_task(uid: u64, new: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn migrate_comment_tasks(new_root: &Path) -> Result<()> {
+pub fn migrate_comment_tasks(new_root: &Path, id: &str) -> Result<()> {
     // Imported libraries must not claim the original configured library's old comment tasks.
     if active().is_some() {
         return Ok(());
     }
     let data = crate::checkpoint::data_dir()?;
-    let id = current_id()?;
-    migrate_comment_tasks_at(&data, new_root, &id)
+    migrate_comment_tasks_at(&data, new_root, id)
 }
 
 fn migrate_comment_tasks_at(data: &Path, new_root: &Path, id: &str) -> Result<()> {
