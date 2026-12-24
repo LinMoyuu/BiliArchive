@@ -226,9 +226,24 @@
 
 /* Message controls share one wrapping toolbar; sentinels follow retained content. */
 #message-workspace .message-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-#message-workspace .message-date-range{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;margin-left:auto;flex-basis:100%;font-size:12px;color:var(--muted)}
-#message-workspace .message-date-range label{display:inline-flex;align-items:center;gap:6px}
-#message-workspace .message-date-range input{height:var(--control-height);padding:0 6px}
+#message-workspace .message-date-range{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#757c8f}
+#message-workspace .message-date-range button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:108px;height:var(--control-height);padding:0 8px;background:#f4f5f9;font-weight:400}
+#message-workspace .message-date-range button:not(.has-date){color:#757c8f}
+#message-workspace .message-date-range button::after{content:"";width:8px;height:5px;background:#00a1d6;clip-path:polygon(0 0,100% 0,50% 100%);}
+#message-workspace .message-date-range button[aria-expanded="true"]{border-color:#f7c3d3}
+#message-workspace .message-calendar{position:fixed;z-index:1100;width:min(340px,calc(100vw - 16px));max-height:calc(100vh - 16px);overflow:auto;box-sizing:border-box;padding:9px;background:#fff;border:1px solid #e5e8f0;border-radius:8px;box-shadow:0 8px 24px #17203322}
+#message-workspace .calendar-nav{display:grid;grid-template-columns:32px minmax(0,1.33fr) minmax(0,1fr) 32px;gap:6px}
+#message-workspace .calendar-nav :is(button,select){height:32px;min-width:0;padding:0 5px}
+#message-workspace .calendar-week,#message-workspace .calendar-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));text-align:center}
+#message-workspace .calendar-week{height:26px;align-items:center;color:#757c8f;font-size:12px}
+#message-workspace .calendar-days{grid-auto-rows:28px}
+#message-workspace .calendar-days button{height:26px;margin:1px 2px;padding:0;border:1px solid transparent;border-radius:5px;background:transparent}
+#message-workspace .calendar-days button:hover{background:#fff0f5}
+#message-workspace .calendar-days .today{border-color:#00a1d6}
+#message-workspace .calendar-days [aria-pressed="true"],#message-workspace .calendar-confirm{background:#fb7299;color:white}
+#message-workspace .calendar-actions{display:grid;grid-template-columns:72px 1fr 72px 72px;gap:6px;margin-top:14px}
+#message-workspace .calendar-actions button{height:30px;padding:0}
+#message-workspace .calendar-error{color:#a8284f;font-size:12px;margin-top:6px}
 #message-workspace .message-toolbar .tools{margin:0}
 #message-workspace .message-toolbar-right{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-left:auto}
 #message-workspace #m-my-comment-note{min-width:0;max-width:100%;font-size:12px;overflow-wrap:anywhere}

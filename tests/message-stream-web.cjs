@@ -1,7 +1,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../web/messages.js'),'utf8').replace(/\r\n/g,'\n').match(/BEGIN WORKSPACE LOGIC\n([\s\S]*?)\n\/\/ END WORKSPACE LOGIC/)[1];
 const nodes=new Map(),requests=[],observers=[];let fail=false,empty=false,defer=false,pending=[],active=0,peak=0;
-const node=id=>{if(!nodes.has(id))nodes.set(id,{value:'',innerHTML:'',textContent:'',isConnected:true,setCustomValidity(value){this.validationMessage=value},reportValidity(){return !node('date-to').validationMessage},querySelectorAll(){return[]},insertAdjacentHTML(_,html){this.innerHTML+=html}});return nodes.get(id)};
+const node=id=>{if(!nodes.has(id))nodes.set(id,{value:'',innerHTML:'',textContent:'',isConnected:true,querySelectorAll(){return[]},insertAdjacentHTML(_,html){this.innerHTML+=html}});return nodes.get(id)};
 class Observer{constructor(cb,options){this.cb=cb;this.options=options;this.targets=new Set();observers.push(this)}observe(n){this.targets.add(n)}unobserve(n){this.targets.delete(n)}disconnect(){this.targets.clear()}fire(n){if(this.targets.has(n))this.cb([{target:n,isIntersecting:true}])}}
 const item=id=>({id:String(id),type:'private',text:'row '+id,raw:{}});
 const context=vm.createContext({console,URL,URLSearchParams,setTimeout,clearTimeout,IntersectionObserver:Observer,location:{href:'http://local/messages'},document:{getElementById:node,querySelectorAll(){return[]}},fetch:async (url,{signal}={})=>{
@@ -57,18 +57,16 @@ vm.runInContext(source,context);const run=code=>vm.runInContext(code,context);co
  assert.equal(requests.length,requestsBeforeCache+2,'an expired first page is fetched again');
  // Applying a range resets the page but keeps text search. The end date includes the whole day.
  run("state.q='needle'");
- node('date-from').value='2026-03-08';node('date-to').value='2026-03-08';
- const applyDates=()=>node('date-range').onsubmit({preventDefault(){}});
- await applyDates();
+ assert(run("commitDate('from','2026-03-08') && commitDate('to','2026-03-08')"));await flush();
  const params=()=>new URL(requests.at(-1),'http://local').searchParams;
  assert.equal(params().get('offset'),'0');
  assert.equal(params().get('q'),'needle');
  assert.equal(Number(params().get('from')),new Date(2026,2,8).getTime()/1000);
  assert.equal(Number(params().get('before')),new Date(2026,2,9).getTime()/1000);
  await run('loadMore(false)');assert.equal(params().get('offset'),'50');assert(params().has('before'));
- node('date-to').value='2026-03-07';const beforeInvalid=requests.length;
- await applyDates();assert.equal(requests.length,beforeInvalid);assert(node('date-to').validationMessage);
- await node('date-clear').onclick();assert(!params().has('from'));assert(!params().has('before'));assert.equal(params().get('offset'),'0');
+ const beforeInvalid=requests.length;
+ assert.equal(run("commitDate('to','2026-03-07')"),false);assert.equal(requests.length,beforeInvalid);
+ run("commitDate('from','');commitDate('to','')");await flush();assert(!params().has('from'));assert(!params().has('before'));assert.equal(params().get('offset'),'0');
  // Toolbar replaces duplicate header refresh and page-switch controls.
  const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');assert(!html.includes('id="message-refresh"'));assert(!html.includes('id="m-prev"'));assert(html.includes('class="message-toolbar-right"><div id="m-status"'));assert(html.includes('id="m-more"'));
  console.log('PASS: automatic append, retained content, duplicate offsets, terminal/empty pages, manual retry, hidden pause/resume, stale isolation, two-request FIFO limit, cancelled queued work and toolbar structure');

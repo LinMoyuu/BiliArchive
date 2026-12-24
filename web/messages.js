@@ -1076,23 +1076,85 @@ $('order').onchange=()=>{
  state.offset=0;return load();
 };
 $('more').onclick=()=>loadMore();
-const dateRangeForm=$('date-range');
-if(dateRangeForm){
- const from=$('date-from'),to=$('date-to');
- const validate=()=>to.setCustomValidity(from.value&&to.value&&from.value>to.value?'结束日期不能早于开始日期':'');
- const apply=range=>{
-  interactionRange=range;
-  if(timer!==undefined){clearTimeout(timer);timer=undefined;state.q=$('q').value;}
-  firstPages.clear();resetChats();return load();
+const datePicker=$('date-picker'),dateValues={from:'',to:''};
+let dateField='',calendarYear=0,calendarMonth=0,pickedDate='';
+const dateKey=(year,month,day)=>[year,String(month+1).padStart(2,'0'),String(day).padStart(2,'0')].join('-');
+function commitDate(field,value){
+ const next={...dateValues,[field]:value};
+ if(next.from&&next.to&&next.from>next.to)return false;
+ dateValues[field]=value;
+ interactionRange={from:dateBoundary(next.from),before:dateBoundary(next.to,true)};
+ if(timer!==undefined){clearTimeout(timer);timer=undefined;state.q=$('q').value;}
+ firstPages.clear();resetChats();load();
+ return true;
+}
+function closeCalendar(restore=false){
+ if(!dateField)return;
+ const trigger=$('date-'+dateField);
+ dateField='';datePicker.hidden=true;trigger.setAttribute('aria-expanded','false');
+ if(restore)trigger.focus();
+}
+function drawCalendar(focus){
+ const today=new Date(),todayKey=dateKey(today.getFullYear(),today.getMonth(),today.getDate());
+ const first=(new Date(calendarYear,calendarMonth,1).getDay()+6)%7;
+ const days=new Date(calendarYear,calendarMonth+1,0).getDate();
+ const options=(length,start,selected,suffix)=>Array.from({length},(_,i)=>{
+  const v=i+start;return `<option value="${v}"${v===selected?' selected':''}>${v}${suffix}</option>`;
+ }).join('');
+ datePicker.innerHTML=`<div class="calendar-nav"><button type="button" data-shift="-1" aria-label="上个月"${calendarYear===2009&&calendarMonth===0?' disabled':''}>◀</button><select data-year aria-label="年份">${options(69,2009,calendarYear,' 年')}</select><select data-month aria-label="月份">${options(12,1,calendarMonth+1,' 月')}</select><button type="button" data-shift="1" aria-label="下个月"${calendarYear===2077&&calendarMonth===11?' disabled':''}>▶</button></div><div class="calendar-week" aria-hidden="true">${[...'一二三四五六日'].map(d=>'<span>'+d+'</span>').join('')}</div><div class="calendar-days">${Array.from({length:42},(_,i)=>{
+  const day=i-first+1;if(day<1||day>days)return '<span></span>';
+  const key=dateKey(calendarYear,calendarMonth,day);
+  return `<button type="button" data-day="${day}" aria-label="${key}" aria-pressed="${key===pickedDate}"${key===todayKey?' class="today" aria-current="date"':''}>${day}</button>`;
+ }).join('')}</div><div class="calendar-actions"><button type="button" data-action="clear">清空</button><span></span><button type="button" data-action="cancel">取消</button><button type="button" class="calendar-confirm" data-action="confirm">确定</button></div><div class="calendar-error" role="alert" hidden></div>`;
+ const anchor=$('date-'+dateField).getBoundingClientRect();
+ const box=datePicker.getBoundingClientRect();
+ datePicker.style.left=Math.max(8,Math.min(anchor.left,window.innerWidth-box.width-8))+'px';
+ datePicker.style.top=Math.max(8,anchor.bottom+4+box.height<=window.innerHeight-8?anchor.bottom+4:anchor.top-box.height-4)+'px';
+ if(focus){
+  (datePicker.querySelector(focus+':not(:disabled)')||datePicker.querySelector('[data-year]'))?.focus();
+ }
+}
+if(datePicker&&typeof window!=='undefined'){
+ for(const field of ['from','to'])$('date-'+field).onclick=()=>{
+  if(dateField===field){closeCalendar(true);return;}
+  closeCalendar();dateField=field;
+  const trigger=$('date-'+field),today=new Date();
+  const current=dateValues[field]||dateKey(today.getFullYear(),today.getMonth(),today.getDate());
+  const [year,month]=current.split('-').map(Number);
+  calendarYear=Math.max(2009,Math.min(2077,year));calendarMonth=month-1;
+  pickedDate=calendarYear===year?current:'';
+  trigger.setAttribute('aria-expanded','true');datePicker.hidden=false;
+  drawCalendar('[aria-pressed="true"]');
  };
- from.oninput=to.oninput=validate;
- dateRangeForm.onsubmit=event=>{
-  event.preventDefault();
-  validate();
-  if(!dateRangeForm.reportValidity())return;
-  return apply({from:dateBoundary(from.value),before:dateBoundary(to.value,true)});
+ datePicker.onchange=event=>{
+  if(event.target.matches('[data-year]')){calendarYear=Number(event.target.value);drawCalendar('[data-year]');}
+  else if(event.target.matches('[data-month]')){calendarMonth=Number(event.target.value)-1;drawCalendar('[data-month]');}
  };
- $('date-clear').onclick=()=>{from.value=to.value='';validate();return apply({});};
+ datePicker.onclick=event=>{
+  const button=event.target.closest('button');if(!button||!dateField)return;
+  const {shift,day,action}=button.dataset;
+  if(shift){
+   const month=new Date(calendarYear,calendarMonth+Number(shift),1);
+   calendarYear=month.getFullYear();calendarMonth=month.getMonth();drawCalendar(`[data-shift="${shift}"]`);
+  }else if(day){
+   pickedDate=dateKey(calendarYear,calendarMonth,day);drawCalendar(`[data-day="${day}"]`);
+  }else if(action==='cancel'){closeCalendar(true);}
+  else if(action==='clear'||action==='confirm'){
+   const value=action==='clear'?'':pickedDate,trigger=$('date-'+dateField);
+   if(!commitDate(dateField,value)){
+    const error=datePicker.querySelector('.calendar-error');error.textContent='结束日期不能早于开始日期';error.hidden=false;return;
+   }
+   trigger.textContent=value?value.replaceAll('-','/'):'不限';
+   trigger.classList.toggle('has-date',!!value);
+   trigger.setAttribute('aria-label',(dateField==='from'?'开始日期：':'结束日期：')+trigger.textContent);
+   closeCalendar(true);
+  }
+ };
+ document.addEventListener?.('keydown',event=>{if(dateField&&event.key==='Escape'){event.preventDefault();closeCalendar(true);}});
+ document.addEventListener?.('pointerdown',event=>{
+  if(dateField&&!datePicker.contains(event.target)&&!event.target.closest('.message-date-range'))closeCalendar();
+ });
+ window.addEventListener?.('resize',()=>{if(dateField)closeCalendar();});
 }
 function refresh(){resetSubjects();if(state.type==='private')privateSessionTop=$('session-pane').scrollTop;resetProfiles(true);if(!privateChat())resetChats();closeLikeView(false);++state.request;invalidateGroups();if(typeof window!=='undefined')window.refreshAccount?.();return summary(undefined,{retain:true});}
 $('refresh').onclick=refresh;const ready=summary(undefined,{eager:true});
@@ -1101,5 +1163,5 @@ $('refresh').onclick=refresh;const ready=summary(undefined,{eager:true});
 return {ready,activate(){workspaceVisible=true;resumePages();watchChat();resumeProfiles();return ready.then(async()=>{
  // Check identity without rebuilding a loaded workspace. Only an account change reloads its data.
  const data=await get('/api/messages/summary?identity=1');if(data.account_uid!==state.uid)return summary(undefined,{eager:true,identity:data});
-}).catch(e=>{$('error').textContent=e.message});},deactivate(){rememberChat();workspaceVisible=false;disconnectPageObservers();chatObserver?.disconnect();disconnectProfileObservers();pauseProfileIndicators();},accountChanged:clearAccount,refresh};
+}).catch(e=>{$('error').textContent=e.message});},deactivate(){closeCalendar();rememberChat();workspaceVisible=false;disconnectPageObservers();chatObserver?.disconnect();disconnectProfileObservers();pauseProfileIndicators();},accountChanged:clearAccount,refresh};
 };
